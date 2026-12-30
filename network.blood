@@ -81,7 +81,7 @@ priv fn validate_network(cfg: Config) fails { Problem } {
     }
 }
 
-priv fn setup_network(base: str, cfg: Config) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+priv fn setup_network(base: str, cfg: Config) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     if cfg.net.starts_with("container:") {
         let name=resolve(base,cfg.net[10..cfg.net.len()].clone())?
         let dir=container(base,name)?
@@ -110,7 +110,16 @@ priv fn setup_network(base: str, cfg: Config) needs { Kernel, std.sys.Process, s
         fds.push(fd)
     }
     check(Kernel.unshare(0x40000000)==0,"cannot isolate network")?
-    let _=capture(["/usr/sbin/ip","link","set","lo","up"])?
+    // Set IFF_UP on the loopback interface inside this namespace.
+    let control=Kernel.socket(2,0x80002,0)
+    check(control>=0,"loopback socket failed")?
+    let request=Vec.filled<u8>(40,0)
+    request[0]=108
+    request[1]=111
+    request[16]=1
+    let result=Kernel.interface(control,0x8914,mut request)
+    close_fd(control)
+    check(result==0,"cannot enable loopback")?
     for i in 0..fds.len() {
         let child=Kernel.fork()
         check(child>=0,"cannot start port proxy")?

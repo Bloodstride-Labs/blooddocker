@@ -1,6 +1,13 @@
 namespace blooddocker
 
 extern service Kernel {
+    fn seek(fd: i32, offset: i64, origin: i32) -> i64 = "lseek"
+    fn permissions(@ptr path: [u8], mode: u32) -> i32 = "chmod"
+    fn owner(@ptr path: [u8], uid: u32, gid: u32) -> i32 = "chown"
+    fn canonical(@ptr path: [u8], @ptr mut result: [u8]) -> u64 = "realpath"
+    fn statx(fd: i32, @ptr path: [u8], flags: i32, mask: u32, @ptr mut result: [u8]) -> i32 = "statx"
+    fn interface(fd: i32, request: u64, @ptr mut addr: [u8]) -> i32 = "ioctl"
+    fn entropy(@ptr mut bytes: [u8], count: u64, flags: u32) -> i64 = "getrandom"
     fn rmdir(@ptr path: [u8]) -> i32 = "rmdir"
     fn fcd(fd: i32) -> i32 = "fchdir"
     fn read_fd(fd: i32, @ptr mut buffer: [u8], size: u64) -> i64 = "read"
@@ -215,6 +222,24 @@ priv fn move_to(src: str, dst: str) needs { Kernel, std.sys.Fs, std.sys.ProcSys 
     try { std.sys.Fs.rename(src,dst)? } catch { _ => fail problem("cannot rename $src to $dst") }
 }
 
+// Auto-removed containers have no restart contract. Keep their records
+// private and publish by rename, without syncing disposable data to disk.
+priv fn temporary(path: str, data: str) needs { Kernel } fails { Problem } {
+    let fd=Kernel.open(z(path),0x800c1,384)
+    check(fd>=0,"cannot create temporary record")?
+    let ok=output(fd,std.bytes.of_str(data))
+    let rc=Kernel.close(fd)
+    check(ok && rc==0,"cannot write temporary record")?
+}
+
+priv fn lifecycle(dir: str, file: str, data: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let path="$dir/$file"
+    if !exists("$dir/lower") { atomic(path,data)?;return }
+    let tmp="$path-${std.sys.Process.pid()}"
+    temporary(tmp,data)?
+    move_to(tmp,path)?
+}
+
 priv fn atomic(path: str, data: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     let tmp="$path.tmp-${std.sys.Process.pid()}"
     write(tmp,data)?
@@ -232,16 +257,26 @@ priv fn copy_tree(src: str, dst: str) needs { Kernel, std.sys.Process, std.sys.F
     let _=capture(["/usr/bin/cp","-a","--reflink=auto","--","$src/.","$dst/"])?
 }
 
-priv fn setup() -> str needs { Kernel, std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { Problem } {
+priv fn setup() -> str needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.ProcSys } fails { Problem } {
     check(Kernel.uid()==0,"run as root in a dedicated Linux test VM")?
     let base=std.os.env("BLOODDOCKER_ROOT") ?? "/var/lib/blooddocker"
     check(base.starts_with("/") && base.len()>2 && clean(base) && !base.contains("..") && !base.ends_with("/"),"use an absolute private state directory")?
     let _=Kernel.mask(63)
     std.sys.Process.ignore_sigpipe()
-    mkdir(base)?
-    check(capture(["/usr/bin/realpath","--",base.clone()])?==base,"state path must be canonical")?
-    check(capture(["/usr/bin/stat","-c","%u:%a","--",base.clone()])?=="0:700","state directory must be owned by root, mode 0700")?
-    for sub in ["containers","images","volumes","tmp"] { mkdir("$base/$sub")? }
+    if !exists(base) { mkdir(base)? }
+    check(base.len()<4096,"store path too long")?
+    let path=z(base)
+    let resolved=Vec.filled<u8>(4096,0)
+    check(Kernel.canonical(path,mut resolved)!=0,"cannot resolve state directory")?
+    for i in 0..path.len() { check(path[i]==resolved[i],"state path must be canonical")? }
+    // Linux statx has a fixed layout. Require UID 0 and a directory with
+    // exactly mode 0700. Do not accept a symlink in place of the store.
+    let info=Vec.filled<u8>(256,0)
+    check(Kernel.statx(-100,path,256,11,mut info)==0 && (info[0]&11)==11,"state stat failed")?
+    check(info[20]==0 && info[21]==0 && info[22]==0 && info[23]==0 && info[28]==192 && info[29]==65,"state directory must be owned by root, mode 0700")?
+    for sub in ["containers","images","volumes","tmp"] {
+        if !exists("$base/$sub") { mkdir("$base/$sub")? }
+    }
     base
 }
 

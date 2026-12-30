@@ -47,10 +47,10 @@ priv fn live_lock(dir: str) -> i32 needs { Kernel, std.sys.Fs, std.sys.ProcSys }
     let fd=Kernel.open(z("$dir/live.lock"),0x80042,384)
     check(fd>=0,"cannot open container lock")?
     errdefer close_fd(fd)
-    for _i in 0..200u64 {
+    for i in 0..240u64 {
         if Kernel.lock(fd,6)==0 { return fd }
         check(running(dir)==0,"container is running")?
-        let _=Kernel.sleep(10000)
+        let _=Kernel.sleep(if i<40 { 100 } else { 10000 })
     }
     fail problem("container cleanup still in progress")
 }
@@ -205,6 +205,19 @@ priv fn supervise(base: str, dir: str, name: str, cfg: Config) -> u8 needs { Ker
     setup_network(base,cfg)?
     check(Kernel.unshare(0x2c020000)==0,"unshare failed: Linux namespaces required")?
     mount_at("none","/","",0x44000,"")?
+    // Only --rm workloads use a temporary upper layer. The image is
+    // read-locked until the supervisor exits, including the copy fallback.
+    let lease=-1i32
+    defer { if lease>=0 { close_fd(lease) } }
+    if exists("$dir/lower") {
+        let src=image_path(base,cfg.image)?
+        lease=Kernel.open(z(src),0x90000,0)
+        check(lease>=0 && Kernel.lock(lease,5)==0 && read("$src/id")?==read("$dir/lower")?,"base image changed")?
+        let opts="lowerdir=$src/rootfs,upperdir=$dir/upper,workdir=$dir/work"
+        if Kernel.mount(z("overlay"),z("$dir/rootfs"),z("overlay"),6,z(opts))!=0 {
+            let _=capture(["/usr/bin/cp","-a","--reflink=auto","--","$src/rootfs/.","$dir/rootfs/"])?
+        }
+    }
     let handshake=Vec.filled<i32>(2,0)
     check(Kernel.pipe(mut handshake,0x80000)==0,"cannot create exec handshake")?
     let gate=Vec.filled<i32>(2,0)
@@ -245,7 +258,7 @@ priv fn supervise(base: str, dir: str, name: str, cfg: Config) -> u8 needs { Ker
     let result=Kernel.read_fd(handshake[0],mut failed,1)
     close_fd(handshake[0])
     if result==0 {
-        atomic("$dir/process",stamp)?
+        lifecycle(dir,"process",stamp)?
     }
     let code=wait_for(child)
     if !group.is_empty() { remove_group(group) }
@@ -280,18 +293,18 @@ priv fn start(base: str, name: str, detach: bool) -> u8 needs { Kernel, std.sys.
         let code=try { supervise(base,dir,name,cfg)? } catch {
             Problem { message } => { std.sys.Stdio.eprintln("blooddocker: $message"); 125u8 }
         }
-        atomic("$dir/exit","$code") ?? ()
+        lifecycle(dir,"exit","$code") ?? ()
         Kernel.halt(code.to_i32())
     }
     if !detach { return wait_for(supervisor) }
-    for _i in 0..500u64 {
+    for _i in 0..20000u64 {
         if exists("$dir/exit") {
             let code=read("$dir/exit")?
             if code=="125" { fail problem("start failed: inspect logs for $name") }
             return 0
         }
         if running(dir)>0 { return 0 }
-        let _=Kernel.sleep(10000)
+        let _=Kernel.sleep(250)
     }
     fail problem("timed out waiting for supervisor")
 }

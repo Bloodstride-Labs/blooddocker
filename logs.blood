@@ -1,0 +1,54 @@
+namespace blooddocker
+
+// Read fixed-size blocks backwards and leave the fd at the first byte
+// of the requested suffix. Ignore one terminal LF when counting lines.
+priv fn position_log(fd: i32, tail: str, preview: bool) needs { Kernel } fails { Problem } {
+    if tail.is_empty() || tail=="all" { return }
+    let count=number(tail)?
+    let end=Kernel.seek(fd,0,2)
+    check(end>=0,"cannot measure log")?
+    if count==0 || end==0 { return }
+    let floor=if preview && end>65536 { end-65536 } else { 0i64 }
+    let cursor=end
+    let block=Vec.filled<u8>(32768,0)
+    let seen=0u64
+    while cursor>floor {
+        let begin=if cursor-floor>32768 { cursor-32768 } else { floor }
+        let n=(cursor-begin).to_u64()
+        check(Kernel.seek(fd,begin,0)==begin && Kernel.read_fd(fd,mut block,n)==n.to_i64(),"log changed while reading")?
+        for j in 0..n {
+            let i=n-j-1
+            if block[i]==10 && begin+i.to_i64()!=end-1 {
+                seen+=1
+                if seen==count {
+                    check(Kernel.seek(fd,begin+i.to_i64()+1,0)>=0,"cannot seek log")?
+                    return
+                }
+            }
+        }
+        cursor=begin
+    }
+    check(Kernel.seek(fd,floor,0)>=0,"cannot seek log")?
+}
+
+priv fn log_command(base: str, args: Vec<str>) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let preview=args.len()==3 && args[1]=="--preview"
+    let limited=args.len()==4 && args[1]=="--tail"
+    check(args.len()==2 || limited || preview,"logs [--tail N] NAME")?
+    let count=if limited { args[2].clone() } else if preview { "60" } else { "all" }
+    if count!="all" { let _=number(count)? }
+    let name=resolve(base,args[args.len()-1])?
+    let dir=container(base,name)?
+    check(exists("$dir/config.json"),"unknown container")?
+    if !exists("$dir/log") { return }
+    let fd=Kernel.open(z("$dir/log"),0x80000,0)
+    check(fd>=0,"cannot open log")?
+    defer close_fd(fd)
+    position_log(fd,count,preview)?
+    let block=Vec.filled<u8>(32768,0)
+    loop {
+        let n=Kernel.read_fd(fd,mut block,32768)
+        check(n>=0,"cannot read log")?
+        if n==0 || !output(1,block[0..n.to_u64()]) { break }
+    }
+}

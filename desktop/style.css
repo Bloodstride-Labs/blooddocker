@@ -1,0 +1,39 @@
+* { font-family: Inter, "DejaVu Sans", sans-serif; font-size: 14px; color: #e9e7ee; }
+window, #main, viewport, scrolledwindow { background: #101015; }
+#rail { background: #19181f; padding: 27px 17px 18px; border-right: 1px solid #302e35; }
+#brand { font-size: 22px; font-weight: 800; letter-spacing: -1px; }
+#main { padding: 27px 31px 25px; }
+#section { font-size: 11px; color: #a19da9; font-weight: 700; letter-spacing: 1.45px; padding: 18px 4px 4px; }
+#title { font-size: 30px; font-weight: 800; letter-spacing: -1px; }
+#lead { color: #aba8b4; }
+#status { font-size: 12px; color: #8de6bc; }
+#problem { font-size: 13px; color: #ff9a9c; }
+#metric { background: #1e1d24; border: 1px solid #312e39; padding: 14px 19px; border-radius: 11px; }
+#count { font-weight: 700; font-size: 27px; }
+#table { border: 1px solid #302d38; border-radius: 9px; padding: 0px; }
+#column { font-size: 11px; font-weight: 700; color: #b4afc0; letter-spacing: 1px; }
+#head { background: #22212a; padding: 10px 15px; }
+#console { background: #0c0c10; color: #d4d0de; font-family: monospace; font-size: 13px; padding: 13px 16px; }
+#detail { font-weight: 700; font-size: 15px; }
+#badge { font-size: 12px; font-weight: 600; color: #f6767e; }
+#live { font-weight: 600; font-size: 13px; color: #80dfb0; }
+#resource { font-size: 14px; font-weight: 600; }
+#cell { font-family: monospace; font-size: 12px; color: #bdb8cd; }
+button { background: #27262f; border: 1px solid #3d3b45; border-radius: 7px; padding: 8px 13px; color: #f2f2f4; text-shadow: none; box-shadow: none; }
+button label { font-size: 13px; font-weight: 600; }
+button:hover { background: #393642; }
+button:focus { border-color: #ea646b; outline: 0; }
+button#go { background: #dd2839; border: 1px solid #fd4753; }
+button#go:hover { background: #f33542; }
+button#go label { color: white; }
+button#nav { background: transparent; border: 1px solid transparent; padding: 12px; }
+button#nav:hover { background: #26252d; }
+button#nav:checked { background: #401f2b; border-color: #662631; }
+button#nav:checked label { color: #ff858e; }
+button#row { border: 0; background: #19181f; border-bottom: 1px solid #2f2d35; border-radius: 0; padding: 14px 15px; }
+button#row:hover { background: #282630; }
+button#row:checked { background: #331e28; box-shadow: inset 3px 0 #fc3d49; }
+button:disabled label { color: #767380; }
+entry { color: #f2eff7; padding: 7px 12px; border-radius: 8px; border: 1px solid #3d3948; background: #1c1b22; }
+entry:focus { border-color: #ea646b; }
+scrollbar slider { min-width: 5px; min-height: 5px; background: #514d5d; border-radius: 6px; }
