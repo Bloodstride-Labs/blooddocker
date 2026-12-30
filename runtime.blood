@@ -122,7 +122,7 @@ priv fn jail(base: str, dir: str, name: str, cfg: Config) needs { Kernel, std.sy
     mount_at("tmpfs",dev,"tmpfs",10,"size=8m,mode=755")?
     for node in ["null","zero","urandom","random","full"] {
         let to="$dev/$node"
-        write(to,"")?
+        temporary(to,"")?
         mount_at("/dev/$node",to,"",4096,"")?
     }
     mount_at("proc",proc,"proc",15,"")?
@@ -139,6 +139,7 @@ priv fn jail(base: str, dir: str, name: str, cfg: Config) needs { Kernel, std.sy
         let mode=if parts.len()==3 { 1u64 } else { 0u64 }
         mount_at("",target,"",4096|32|2|4|mode,"")?
     }
+    if cfg.net=="slirp" { resolver(dir,fs)? }
     let mode=if cfg.readonly { 1u64 } else { 0u64 }
     mount_at("",fs,"",4096|32|2|4|mode,"")?
     check(Kernel.hostname(z(name),name.len())==0,"hostname failed")?

@@ -10,7 +10,7 @@
   <a href="https://github.com/Bloodstride-Labs/blooddocker/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-b2142a" alt="MIT"></a>
 </p>
 
-**Experimental 0.2.0 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
+**Experimental 0.2.1 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
 
 [Desktop](#desktop) · [Timings](benchmarks/README.md) · [Build](#build) · [Try it offline](#try-it-offline) · [Run a web service](#run-a-web-service) · [Use the Docker CLI](#use-the-docker-cli) · [Compatibility](#compatibility) · [Contribute](CONTRIBUTING.md)
 
@@ -22,7 +22,7 @@ Download `blooddocker-linux-amd64` from a successful [main branch build](https:/
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./blooddocker_0.2.0_amd64.deb
+sudo apt install ./blooddocker_0.2.1_amd64.deb
 blooddocker version
 sudo blooddocker bootstrap
 sudo blooddocker run --rm busybox echo hello
@@ -37,7 +37,7 @@ The package installs the CLI in /usr/bin and the examples in /usr/share/blooddoc
 Install the optional GTK 3 package alongside the CLI in a disposable Ubuntu graphical VM or Ubuntu WSL2 with WSLg. Start the desktop as your ordinary login. A terminal asks sudo for a short-lived authorization to run engine commands. The GUI uses the default local store. The package does not create a VM, start a background service or change Docker contexts.
 
 ~~~sh
-sudo apt install ./blooddocker_0.2.0_amd64.deb ./blooddocker-desktop_0.2.0_amd64.deb
+sudo apt install ./blooddocker_0.2.1_amd64.deb ./blooddocker-desktop_0.2.1_amd64.deb
 blooddocker-desktop
 ~~~
 
@@ -115,17 +115,30 @@ sudo ./out/blooddocker run --rm page-source cat /publish/index.html
 
 Stages execute in order, up to 64 per file. Use unique stage names beginning with a letter. A target stops the build at the end of the named stage. Only earlier stages may be used as COPY sources. COPY accepts one regular file or directory and requires a fresh destination for each file. Keep the build context small and free of secrets.
 
+### Optional outbound networking
+
+On a dedicated Linux VM with /dev/net/tun, install slirp4netns for user-mode networking. This mode lets the container contact external services and other reachable addresses. It disables the helper's host-loopback route. Review [the trust boundary](SECURITY.md) first.
+
+~~~sh
+sudo apt install slirp4netns
+sudo ./out/blooddocker run --rm --network slirp --read-only --user 1001 busybox nslookup example.com
+~~~
+
+The default network remains isolated. Each slirp workload starts a separate helper and gets a read-only resolver file. Startup fails if the helper cannot configure the interface. There is no change to the host firewall or default route.
+
 ### Multiple services
 
 After removing the standalone web container, start the [sample project](examples/compose.yaml). Its separate counter service records each start in a named volume.
 
 ~~~sh
-sudo ./out/blooddocker compose -f examples/compose.yaml up
+sudo ./out/blooddocker compose -f examples/compose.yaml up --wait
 sudo ./out/blooddocker compose -f examples/compose.yaml ps
 sudo ./out/blooddocker exec demo-counter cat /data/starts
 sudo ./out/blooddocker compose -f examples/compose.yaml down
 sudo ./out/blooddocker volume ls
 ~~~
+
+The example starts the counter after an HTTP probe inside the web container succeeds. Short-form depends_on requires a running service. Long-form conditions support service_started, service_healthy and service_completed_successfully. Completion waits up to 60 seconds. Define a healthcheck with an array beginning with CMD or CMD-SHELL. Timeout and interval use whole seconds from 1s to 30s. Retries range from 1 to 30. The --wait flag also checks services without dependents. These are startup checks only. Use down for reverse dependency order.
 
 Project names prefix container names. Volume names are store-wide and survive down. Recreate the project to pick up configuration changes. If a service fails halfway through startup, inspect the logs and run down with the same file to remove the project's containers.
 
@@ -171,9 +184,9 @@ The HTTP server implements a subset of the [Docker Engine API](https://docs.dock
 | Resources | cgroup v2 memory, CPU quota and process limits, basic stats | Requires writable delegated controllers. No global resource management. |
 | Images | Bootstrap, import, pull, list, tag, commit, save, load, export, remove | Public Docker Hub Linux amd64 tags. No push, private login, multi-platform selection or incremental pull cache. Load expects the single-layer archive produced by save. |
 | Dockerfile | Multi-stage FROM, --target, COPY --from, WORKDIR, ENV, USER, RUN, CMD, ENTRYPOINT | No BuildKit, layer cache, build secrets, substitution or .dockerignore. Use a narrow context. |
-| Networking | Private loopback, shared container namespace, explicit host mode, loopback TCP publishing | No bridge, NAT, DNS service discovery or UDP forwarding. Default containers have no outgoing internet route. |
+| Networking | Private loopback, opt-in slirp egress and DNS, shared container namespace, explicit host mode, loopback TCP publishing | No shared bridge, cross-service DNS discovery or UDP forwarding. Default containers have no outgoing internet route. |
 | Storage | Private OverlayFS for --rm with copy fallback, independent copies for retained containers and named volumes, read-only mounts, volume ls/create/inspect/rm | No snapshots of --rm containers or arbitrary host bind mounts |
-| Projects | Named YAML/JSON services, commands, environment, ports, named volumes, up/ps/down | A subset handled by the Blooddocker CLI. No general Docker Compose plugin compatibility, automatic dependency scheduling or health checks. |
+| Projects | Named YAML/JSON services, commands, environment, ports, named volumes, dependency order, startup probes, up/ps/down | A subset handled by the Blooddocker CLI. No general Docker Compose plugin compatibility, continuous health monitoring or automatic restart. |
 | Docker client | Ping, version, info, Docker Hub pull, image listing, create/start, non-interactive run, wait, logs, inspect, exec, basic volumes and removal | No events, streaming stats, interactive attach, full filtering or remote daemon transport |
 
 Use `--memory 64m --cpus 0.5 --pids-limit 32` before the image name to apply resource limits. Use `--network host` only for trusted processes that explicitly need host networking. The server and CLI must use the same BLOODDOCKER_ROOT if you select a custom store.
@@ -186,7 +199,7 @@ Use `--memory 64m --cpus 0.5 --pids-limit 32` before the image name to apply res
 
 ## Verification
 
-Run [the integration tests](tests/linux.sh) in a disposable Linux VM. Install a Docker CLI for the compatibility checks. Test inputs are generated locally. The separate [registry check](tests/registry.sh) needs internet access. With a Docker CLI installed it also pulls and runs hello-world through the private socket.
+Run [the integration tests](tests/linux.sh) in a disposable Linux VM. Install a Docker CLI for the compatibility checks. Test inputs are generated locally. Run [service readiness tests](tests/readiness.sh) offline or [the optional slirp test](tests/egress.sh) with network access. The separate [registry check](tests/registry.sh) needs internet access. With a Docker CLI installed it also pulls and runs hello-world through the private socket.
 
 ~~~sh
 sudo bash tests/linux.sh "$PWD/out/blooddocker"

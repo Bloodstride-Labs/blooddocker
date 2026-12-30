@@ -1,6 +1,9 @@
 namespace blooddocker
 
 extern service Kernel {
+    fn signal_group(pid: i32, sig: i32) -> i32 = "kill"
+    fn parent() -> i32 = "getppid"
+    fn poll(@ptr mut items: [i32], n: u64, ms: i32) -> i32 = "poll"
     fn seek(fd: i32, offset: i64, origin: i32) -> i64 = "lseek"
     fn permissions(@ptr path: [u8], mode: u32) -> i32 = "chmod"
     fn owner(@ptr path: [u8], uid: u32, gid: u32) -> i32 = "chown"

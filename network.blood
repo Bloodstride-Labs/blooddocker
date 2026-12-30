@@ -71,8 +71,8 @@ priv fn forward(listener: i32, target: u32) needs { Kernel } {
 priv fn validate_network(cfg: Config) fails { Problem } {
     if cfg.net.starts_with("container:") {
         let _=checked(cfg.net[10..cfg.net.len()].clone())?
-    } else { check(cfg.net=="none" || cfg.net=="host","unknown network mode")? }
-    check(cfg.net=="none" || cfg.ports.is_empty(),"only private network namespaces can publish ports")?
+    } else { check(cfg.net=="none" || cfg.net=="slirp" || cfg.net=="host","unknown network mode")? }
+    check(cfg.net=="none" || cfg.net=="slirp" || cfg.ports.is_empty(),"only private network namespaces can publish ports")?
     for spec in cfg.ports {
         let pieces=spec.split(":")
         check(pieces.len()==2,"use HOST_PORT:CONTAINER_PORT")?
@@ -81,7 +81,7 @@ priv fn validate_network(cfg: Config) fails { Problem } {
     }
 }
 
-priv fn setup_network(base: str, cfg: Config) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+priv fn setup_network(base: str, cfg: Config) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     if cfg.net.starts_with("container:") {
         let name=resolve(base,cfg.net[10..cfg.net.len()].clone())?
         let dir=container(base,name)?
@@ -109,6 +109,8 @@ priv fn setup_network(base: str, cfg: Config) needs { Kernel, std.sys.Fs, std.sy
         check(fd>=0 && Kernel.bind(fd,loopback(host),16)==0 && Kernel.listen(fd,128)==0,"port unavailable: $host")?
         fds.push(fd)
     }
+    let host=if cfg.net=="slirp" { Kernel.open(z("/proc/self/ns/net"),0x80000,0) } else { -1i32 }
+    defer { if host>=0 { close_fd(host) } }
     check(Kernel.unshare(0x40000000)==0,"cannot isolate network")?
     // Set IFF_UP on the loopback interface inside this namespace.
     let control=Kernel.socket(2,0x80002,0)
@@ -120,6 +122,7 @@ priv fn setup_network(base: str, cfg: Config) needs { Kernel, std.sys.Fs, std.sy
     let result=Kernel.interface(control,0x8914,mut request)
     close_fd(control)
     check(result==0,"cannot enable loopback")?
+    if cfg.net=="slirp" { check(host>=0,"cannot open outer network")?;egress(host)? }
     for i in 0..fds.len() {
         let child=Kernel.fork()
         check(child>=0,"cannot start port proxy")?

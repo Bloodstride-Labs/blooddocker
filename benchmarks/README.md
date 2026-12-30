@@ -8,13 +8,13 @@ Blooddocker and Podman used their own CLIs. Docker Engine and Kiri used Docker C
 
 | Engine | Run true | Write 1 MiB | Exec echo |
 | --- | ---: | ---: | ---: |
-| Blooddocker 0.2.0 | 14.92 / 19.46 | 18.39 / 27.14 | 3.76 / 7.33 |
-| Docker | 267.49 / 326.95 | 250.86 / 327.52 | 107.53 / 136.35 |
-| Podman | 217.14 / 256.09 | 206.31 / 261.89 | 157.98 / 208.27 |
-| Kiri | 41.73 / 52.98 | 45.32 / 58.72 | 31.74 / 41.81 |
-| Blooddocker 0.1.0 | 56.18 / 67.30 | 54.05 / 71.59 | 17.07 / 25.91 |
+| Blooddocker 0.2.1 | 12.87 / 14.87 | 18.76 / 26.33 | 3.20 / 5.16 |
+| Docker | 242.86 / 328.76 | 265.55 / 467.29 | 97.69 / 116.58 |
+| Podman | 200.85 / 233.74 | 205.46 / 313.75 | 160.96 / 191.31 |
+| Kiri | 40.96 / 51.58 | 47.99 / 80.86 | 27.96 / 33.87 |
+| Blooddocker 0.1.0 | 51.49 / 62.02 | 53.79 / 74.34 | 14.04 / 21.52 |
 
-[Raw samples](wsl2.json). The native Blooddocker workflow had the lowest median for all three workloads in this run. Its process startup time includes less client work than a Docker CLI invocation.
+[Raw samples](v021.json). The native Blooddocker workflow had the lowest median for all three workloads in this run. Its process startup time includes less client work than a Docker CLI invocation.
 
 ## What happens when every engine uses the same client?
 
@@ -22,12 +22,14 @@ Docker CLI 29.1.3 ran the timed operations for all four engines. Podman used its
 
 | Engine | Run true | Write 1 MiB | Exec echo |
 | --- | ---: | ---: | ---: |
-| Blooddocker 0.2.0 | 48.81 / 73.42 | 52.75 / 81.84 | 25.02 / 33.71 |
-| Docker | 292.19 / 364.88 | 277.82 / 367.40 | 87.09 / 101.29 |
-| Podman | 347.86 / 378.49 | 348.37 / 387.78 | 104.09 / 114.55 |
-| Kiri | 44.16 / 57.35 | 49.93 / 74.41 | 23.35 / 31.91 |
+| Blooddocker 0.2.1 | 48.27 / 89.43 | 47.71 / 63.56 | 25.24 / 38.51 |
+| Docker | 291.75 / 413.24 | 247.26 / 354.70 | 90.88 / 103.65 |
+| Podman | 352.82 / 429.25 | 334.55 / 366.78 | 104.64 / 126.07 |
+| Kiri | 45.53 / 85.85 | 46.50 / 57.72 | 24.72 / 36.23 |
 
-[Raw samples](shared-wsl2.json). Kiri had the lowest median in each shared-client case. Even with the same client, the results include connection handling and the entire lifecycle. They do not isolate the kernel or predict application throughput.
+[Raw samples](shared-v021.json). Kiri had the lowest median in each shared-client case. Even with the same client, the results include connection handling and the entire lifecycle. They do not isolate the kernel or predict application throughput.
+
+[Earlier 0.2.0 native samples](wsl2.json) · [Earlier 0.2.0 shared-client samples](shared-wsl2.json)
 
 ## Reproduce
 

@@ -1,0 +1,140 @@
+namespace blooddocker
+
+priv fn dependencies(service: std.json.Value) -> Vec<str> fails { Problem } {
+    let deps=field(service,"depends_on")
+    if deps.is_null() { return [] }
+    if deps.is_array() { return strings(deps)? }
+    keys_of(deps)?
+}
+
+priv fn condition(service: std.json.Value, dep: str) -> str fails { Problem } {
+    let deps=field(service,"depends_on")
+    if deps.is_array() { return "service_started" }
+    let policy=field(deps,dep)
+    allowed_fields(policy,["condition"])?
+    let kind=string(policy,"condition")
+    check(kind=="service_started" || kind=="service_healthy" || kind=="service_completed_successfully","unsupported dependency condition")?
+    kind
+}
+
+priv fn seconds(v: std.json.Value, fallback: u64) -> u64 fails { Problem } {
+    if v.is_null() { return fallback }
+    let s=v.as_str() ?? ""
+    check(s.ends_with("s") && s.len()>1,"duration must use whole seconds")?
+    let n=number(s[0..s.len()-1].clone())?
+    check(n>=1 && n<=30,"duration must be 1s through 30s")?
+    n
+}
+
+struct Probe {
+    argv: Vec<str>
+    retries: u64
+    interval: u64
+    timeout: u64
+}
+
+priv fn probe_config(spec: std.json.Value) -> Probe fails { Problem } {
+    allowed_fields(spec,["test","retries","interval","timeout"])?
+    let parts=strings(field(spec,"test"))?
+    check(parts.len()>=2,"expected a nonempty healthcheck test array")?
+    let argv=rest(parts,1)
+    if parts[0]=="CMD-SHELL" {
+        check(parts.len()==2,"CMD-SHELL needs one expression")?
+        argv=["/bin/sh","-c",parts[1].clone()]
+    } else { check(parts[0]=="CMD","expected CMD or CMD-SHELL")? }
+    let raw=field(spec,"retries")
+    let retries=if raw.is_null() { 3u64 } else { raw.as_u64() ?? 0 }
+    check(retries>0 && retries<=30,"healthcheck retries must be 1 to 30")?
+    let interval=seconds(field(spec,"interval"),1)?
+    let timeout=seconds(field(spec,"timeout"),3)?
+    Probe { argv,retries,interval,timeout }
+}
+
+// Stable topological order, validated before creating any containers.
+priv fn service_order(services: std.json.Value) -> Vec<str> fails { Problem } {
+    let names=keys_of(services)?
+    check(names.len()>0 && names.len()<=64,"expected 1 to 64 services")?
+    let ordered=Vec.new<str>()
+    for name in names {
+        let _=checked(name)?
+        let service=field(services,name)
+        let probe=field(service,"healthcheck")
+        if !probe.is_null() { let _=probe_config(probe)? }
+        for dep in dependencies(service)? {
+            check(names.contains(dep),"unknown dependency: $dep")?
+            if condition(service,dep)?=="service_healthy" {
+                check(!field(field(services,dep),"healthcheck").is_null(),"missing healthcheck for $dep")?
+            }
+        }
+    }
+    while ordered.len()<names.len() {
+        let size=ordered.len()
+        for name in names {
+            if ordered.contains(name) { continue }
+            let ready=for dep in dependencies(field(services,name))? {
+                if !ordered.contains(dep) { break false }
+            } else { true }
+            if ready { ordered.push(name.clone()) }
+        }
+        check(ordered.len()>size,"dependency cycle in compose project")?
+    }
+    ordered
+}
+
+// Run the probe in a separate process group so a blocked probe and its
+// ordinary children can be stopped together without stopping the service.
+priv fn check_once(dir: str, probe: Probe) -> bool needs { Kernel, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    let pid=Kernel.fork()
+    check(pid>=0,"could not fork readiness check")?
+    if pid==0 {
+        if Kernel.session()<0 { Kernel.halt(125) }
+        let sink=Kernel.open(z("/dev/null"),2,0)
+        if sink<0 || Kernel.redirect(sink,0)<0 || Kernel.redirect(sink,1)<0 || Kernel.redirect(sink,2)<0 { Kernel.halt(125) }
+        let result=enter(dir,probe.argv) ?? 125
+        Kernel.halt(result.to_i32())
+    }
+    let state=Vec.filled<i32>(1,0)
+    for _i in 0..(probe.timeout*100) {
+        let rc=Kernel.wait(pid,mut state,1)
+        if rc==pid { return state[0]==0 }
+        check(rc==0,"readiness wait failed")?
+        let _=Kernel.sleep(10000)
+    }
+    let _=Kernel.signal_group(-pid,9)
+    let _=Kernel.signal_group(pid,9)
+    let _=wait_for(pid)
+    false
+}
+
+priv fn wait_service(dir: str, name: str, policy: str, service: std.json.Value) needs { Kernel, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    if policy=="service_completed_successfully" {
+        for _i in 0..1200u64 {
+            if exists("$dir/exit") {
+                check(read("$dir/exit")?=="0","dependency failed: $name")?
+                return
+            }
+            let _=Kernel.sleep(50000)
+        }
+        fail problem("dependency did not finish in 60 seconds: $name")
+    }
+    check(running(dir)>0,"dependency not running: $name")?
+    if policy=="service_started" { return }
+    let probe=probe_config(field(service,"healthcheck"))?
+    for i in 0..probe.retries {
+        if i>0 {
+            for _j in 0..(probe.interval*10) { let _=Kernel.sleep(100000) }
+        }
+        if running(dir)==0 { break }
+        if check_once(dir,probe)? && running(dir)>0 { return }
+    }
+    fail problem("readiness check failed for $name")
+}
+
+test "compose plans dependencies first and rejects cycles" {
+    let services=json("{\"app\":{\"depends_on\":[\"db\"]},\"db\":{\"depends_on\":[\"init\"]},\"init\":{}}")?
+    let plan=service_order(services)?
+    assert plan[0]=="init" && plan[2]=="app"
+    let cycle=json("{\"a\":{\"depends_on\":[\"b\"]},\"b\":{\"depends_on\":[\"a\"]}}")?
+    let refused=service_order(cycle) ?? []
+    assert refused.len()==0
+}

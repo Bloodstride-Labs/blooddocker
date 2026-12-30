@@ -4,7 +4,7 @@ Blooddocker is an experimental Linux engine for a dedicated, disposable developm
 
 ## Boundaries
 
-- The supervisor uses new mount, PID, IPC and UTS namespaces. The default network is a separate namespace with loopback. Published TCP ports bind to host loopback. The explicit host mode shares host networking.
+- The supervisor uses new mount, PID, IPC and UTS namespaces. The default network is a separate namespace with loopback. Published TCP ports bind to host loopback. The explicit host mode shares host networking. The slirp mode grants outbound connectivity through a per-container slirp4netns process with its seccomp option enabled. It can reach DNS, external destinations, LAN addresses and any other services routable through the VM. Disabling the helper’s host loopback mapping is not a network access policy. Use it only in a VM with appropriate external network restrictions.
 - The child mounts a private root tree, a read-only proc filesystem and a small set of devices. It changes root, clears supplementary groups and drops the capability bounding set. It applies no-new-privileges and a limited seccomp denylist before replacing itself with the requested program.
 - No user namespace or subordinate UID mapping is set up. UID 0 maps to the VM's root UID. There is no AppArmor or SELinux policy bundled here. The seccomp list does not attempt the coverage of a mature container platform. Use a VM with no secrets or valuable data. Do not expose host directories to that VM.
 - Resource controls require a writable cgroup v2 hierarchy with the requested controllers available. A missing requested control fails startup. There is no quota on image downloads after decompression, volume growth, retained logs or aggregate disk use. Keep the VM's storage bounded.

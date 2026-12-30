@@ -4,7 +4,15 @@ services:
     image: landing
     ports: ["18080:8080"]
     read_only: true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/"]
+      interval: 1s
+      timeout: 2s
+      retries: 5
   counter:
+    depends_on:
+      web:
+        condition: service_healthy
     image: busybox
     volumes: ["counter-data:/data"]
     command: ["sh", "-c", "date -u >> /data/starts; exec sleep 3600"]
