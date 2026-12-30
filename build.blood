@@ -46,7 +46,36 @@ priv fn copy_context(fs: str, src: str, target: str, depth: u64) needs { Kernel,
     let _=capture(["/usr/bin/cp","--remove-destination","--preserve=mode","--",src.clone(),"$fs$target"])?
 }
 
-priv fn build_image(base: str, root: str, tag: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Problem } {
+// Aliases refer to completed stages only. Never turn an unchecked stage
+// reference into part of a host path. Missing stages return names.len().
+priv fn stage_number(names: Vec<str>, ref: str) -> u64 {
+    if !ref.is_empty() {
+        for i in 0..names.len() {
+            if ref=="$i" || names[i]==ref.lower() { return i }
+        }
+    }
+    names.len()
+}
+
+priv fn stage_alias(tokens: Vec<str>, names: Vec<str>) -> str fails { Problem } {
+    if tokens.len()==2 { return "" }
+    check(tokens.len()==4 && tokens[2].lower()=="as","expected FROM IMAGE [AS STAGE]")?
+    let name=tokens[3].lower()
+    check(valid(name) && name.byte(0)>=97 && name!="scratch","invalid stage name")?
+    check(stage_number(names,name)==names.len(),"duplicate build stage")?
+    name
+}
+
+struct BuildRequest {
+    root: str
+    tag: str
+    target: str
+}
+
+priv fn build_image(base: str, request: BuildRequest) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Problem } {
+    let root=request.root
+    let tag=request.tag
+    let wanted=request.target
     let dest=image_dir(base,tag)?
     check(!exists(dest),"tag already exists")?
     let context=capture(["/usr/bin/realpath","-e","--",root.clone()])?
@@ -55,9 +84,10 @@ priv fn build_image(base: str, root: str, tag: str) needs { Kernel, std.sys.Proc
     let source=read("$context/Dockerfile")?
     let stage=stage_dir(base)?
     defer discard(stage)
-    let dir="$stage/build"
-    fresh(dir)?
-    let fs="$dir/rootfs"
+    let names=Vec.new<str>()
+    let alias=""
+    let dir=""
+    let fs=""
     let cfg=blank(tag)
     let ready=false
     for line in source.lines() {
@@ -65,16 +95,31 @@ priv fn build_image(base: str, root: str, tag: str) needs { Kernel, std.sys.Proc
         if text.is_empty() || text.starts_with("#") { continue }
         let tokens=words(text)
         check(tokens.len()>=2,"incomplete Dockerfile instruction")?
-        let op=tokens[0]
+        let op=tokens[0].upper()
         let value=text[op.len()..text.len()].trim()
         if op=="FROM" {
-            check(!ready && tokens.len()==2,"one FROM stage is supported")?
-            if value=="scratch" {
+            if ready {
+                if !wanted.is_empty() && alias==wanted.lower() { break }
+                write("$dir/config.json",std.json.encode(cfg))?
+                names.push(alias.clone())
+            }
+            check(names.len()<64,"at most 64 stages are supported")?
+            alias=stage_alias(tokens,names)?
+            dir="$stage/build-${names.len()}"
+            fresh(dir)?
+            fs="$dir/rootfs"
+            let parent=tokens[1]
+            let idx=stage_number(names,parent)
+            if parent=="scratch" {
+                cfg=blank(tag)
                 fresh(fs)?
                 let _=capture(["/usr/bin/chmod","755",fs.clone()])?
             } else {
-                if !exists(image_dir(base,value)?) { pull(base,value)? }
-                let src=image_path(base,value)?
+                let src="$stage/build-$idx"
+                if idx==names.len() {
+                    if !exists(image_dir(base,parent)?) { pull(base,parent)? }
+                    src=image_path(base,parent)?
+                }
                 cfg=load("$src/config.json")?
                 copy_tree("$src/rootfs",fs)?
             }
@@ -95,12 +140,25 @@ priv fn build_image(base: str, root: str, tag: str) needs { Kernel, std.sys.Proc
         } else if op=="CMD" { cfg.cmd=command_line(value)? }
         else if op=="ENTRYPOINT" { cfg.entry=command_line(value)? }
         else if op=="COPY" {
-            check(tokens.len()==3 && !tokens[1].starts_with("/") && !tokens[1].starts_with("--"),"COPY needs a relative source and a destination")?
-            let src=capture(["/usr/bin/realpath","-e","--","$context/${tokens[1]}"])?
-            check(src==context || src.starts_with("$context/"),"COPY cannot leave its context")?
-            let target=absolute(cfg.cwd,tokens[2])?
+            let origin=context.clone()
+            let offset=1u64
+            if tokens[1].starts_with("--from=") {
+                check(tokens.len()==4,"expected COPY --from=STAGE SOURCE DESTINATION")?
+                let ref=tokens[1][7..tokens[1].len()].clone()
+                let idx=stage_number(names,ref)
+                check(idx<names.len(),"COPY --from needs an earlier build stage")?
+                origin="$stage/build-$idx/rootfs"
+                offset=2
+            } else {
+                check(tokens.len()==3 && !tokens[1].starts_with("/") && !tokens[1].starts_with("--"),"COPY needs a relative source and a destination")?
+            }
+            let path=absolute("/",tokens[offset])?
+            let src=capture(["/usr/bin/realpath","-e","--","$origin$path"])?
+            check(src==origin || src.starts_with("$origin/"),"COPY cannot leave its source tree")?
+            let dest_path=tokens[offset+1]
+            let target=absolute(cfg.cwd,dest_path)?
             let info=try { std.sys.Fs.stat(src)? } catch { _ => fail problem("bad source") }
-            if info.kind is .File && (tokens[2].ends_with("/") || tokens[2]==".") {
+            if info.kind is .File && (dest_path.ends_with("/") || dest_path==".") {
                 let pieces=src.split("/")
                 target=absolute(target,pieces[pieces.len()-1])?
             }
@@ -119,6 +177,7 @@ priv fn build_image(base: str, root: str, tag: str) needs { Kernel, std.sys.Proc
         } else { fail problem("unsupported instruction: $op") }
     }
     check(ready,"empty Dockerfile")?
+    check(wanted.is_empty() || alias==wanted.lower(),"unknown build target")?
     let stage_image="$stage/image"
     fresh(stage_image)?
     move_to(fs,"$stage_image/rootfs")?

@@ -88,7 +88,35 @@ reject "$bd" build -t unsafe input
 printf 'FROM busybox\nRUN exit 9\n' > input/Dockerfile
 reject "$bd" build -t failed input
 ! "$bd" images | grep -q '^failed'
-echo 'Image and isolation checks passed'
+cat > input/Dockerfile <<'DOCKERFILE'
+from busybox as Builder
+WORKDIR /work
+ENV MODE=builder
+COPY note .
+RUN mkdir output && cp note output/file
+FROM builder AS checked
+RUN test "$(cat output/file)" = built && echo "$MODE" > /work/verified
+FROM busybox
+COPY --from=0 /work/output /app
+COPY --from=CHECKED /work/verified /app/
+CMD ["sh","-c","test -z \"$MODE\" && test ! -f /work/note && cat /app/file /app/verified"]
+DOCKERFILE
+"$bd" build -t isolated input
+test "$("$bd" run --rm isolated)" = "$(printf 'built\nbuilder')"
+"$bd" build --target BUILDER -t intermediate input
+test "$("$bd" run --rm intermediate sh -c 'test ! -f verified && cat note')" = built
+reject "$bd" build -t no-target --target missing input
+printf 'FROM busybox AS x\nFROM scratch\nCOPY --from=missing /bin/busybox /app\n' > input/Dockerfile
+reject "$bd" build -t badref input
+printf 'FROM busybox AS x\nFROM scratch\nCOPY --from=x ../../missing /app\n' > input/Dockerfile
+reject "$bd" build -t outside input
+printf 'FROM busybox AS x\nFROM busybox AS X\n' > input/Dockerfile
+reject "$bd" build -t duplicate input
+printf 'FROM busybox AS x\nFROM scratch\nCOPY --from=x /bin/busybox /busybox\nENTRYPOINT ["/busybox","true"]\n' > input/Dockerfile
+"$bd" build -t tiny input
+"$bd" run --rm tiny
+test -z "$(ls -A "$BLOODDOCKER_ROOT/tmp")"
+echo 'Image, multi-stage build and isolation checks passed'
 
 cat > compose.yaml <<'YAML'
 name: check

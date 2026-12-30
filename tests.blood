@@ -58,3 +58,14 @@ test "query names are exact and do not consume another parameter" {
     assert query(req,"tag")=="v:1"
     assert query(req,"id")==""
 }
+
+test "stage aliases resolve to prior indices, never paths" {
+    let names: Vec<str> = ["compile","","check"]
+    assert stage_number(names,"COMPILE")==0
+    assert stage_number(names,"1")==1
+    assert stage_number(names,"check")==2
+    for key in ["","../check","unknown","30","-1"] { assert stage_number(names,key)==3 }
+    assert stage_alias(["FROM","busybox","AS","Next"],names)?=="next"
+    assert (stage_alias(["FROM","scratch","as","2"],names) ?? "bad")=="bad"
+    assert (stage_alias(["FROM","busybox","as","Check"],names) ?? "bad")=="bad"
+}

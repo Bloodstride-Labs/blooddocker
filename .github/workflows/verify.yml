@@ -31,10 +31,14 @@ jobs:
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - name: Build and test the Blood code
         run: sh scripts/build.sh
+      - name: Build and verify the Ubuntu package
+        run: sh scripts/package.sh
       - name: Check Linux isolation, image operations and Docker CLI interoperability
         run: sudo timeout -k 10 180 bash tests/linux.sh "$PWD/out/blooddocker"
       - name: Verify the sample project
-        run: sudo timeout -k 10 90 bash tests/example.sh "$PWD/out/blooddocker"
+        run: |
+          sudo dpkg -i out/blooddocker_*_amd64.deb
+          sudo timeout -k 10 90 bash tests/example.sh /usr/bin/blooddocker
       - name: Check Docker Hub from a disposable store
         if: github.event_name == 'workflow_dispatch' && inputs.registry
         run: sudo timeout -k 10 180 bash tests/registry.sh "$PWD/out/blooddocker"
