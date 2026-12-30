@@ -94,7 +94,7 @@ priv fn compose(base: str, argv: Vec<str>) needs { Kernel, std.sys.Process, std.
             say("$name\t${status(dir)}")
         } else if action=="down" {
             terminate(dir,2)?
-            erase(dir)?
+            erase(base,dir)?
             say(name)
         } else { say("$name\t${status(dir)}") }
     }

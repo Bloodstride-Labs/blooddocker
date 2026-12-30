@@ -52,12 +52,17 @@ priv fn status(dir: str) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } {
     "created"
 }
 
-priv fn erase(dir: str) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
-    let lock=lock_path("$dir/live.lock")?
+priv fn erase(base: str, dir: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let lock=live_lock(dir)?
     defer close_fd(lock)
     check(running(dir)==0,"stop the container before removing")?
     check(exists("$dir/config.json"),"unknown container")?
-    remove(dir)?
+    // Unpublish the whole record in one rename before recursively
+    // cleaning up. Concurrent listings must not see half-deleted state.
+    let trash=stage_dir(base)?
+    defer discard(trash)
+    move_to(dir,"$trash/container")?
+    remove("$trash/container")?
 }
 
 priv fn options(base: str, args: Vec<str>, now: bool) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
@@ -115,7 +120,7 @@ priv fn options(base: str, args: Vec<str>, now: bool) -> u8 needs { Kernel, std.
     if !now { say(name);return 0 }
     let code=start(base,name,detach)?
     if detach { say(name) }
-    if clean_up { erase(container(base,name)?)? }
+    if clean_up { erase(base,container(base,name)?)? }
     code
 }
 
@@ -240,6 +245,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Kernel, std.sys.Process, std.sys.
     }
     if cmd=="exec" { return enter(dir,rest(args,2))? }
     if cmd=="commit" {
+        let lock=live_lock(dir)?
+        defer close_fd(lock)
         check(running(dir)==0,"stop before committing")?
         snapshot(base,dir,require_arg(args,2)?)?
         return 0
@@ -251,11 +258,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Kernel, std.sys.Process, std.sys.
         return 0
     }
     if cmd=="wait" {
-        while !exists("$dir/exit") {
-            check(running(dir)>0,"not running")?
-            let _=Kernel.sleep(50000)
-        }
-        say(read("$dir/exit")?)
+        let code=wait_status(dir)?
+        say("$code")
         return 0
     }
     if cmd=="stop" || cmd=="restart" { terminate(dir,3)? }
@@ -263,7 +267,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Kernel, std.sys.Process, std.sys.
     else if cmd=="kill" { send(dir,9)? }
     else if cmd=="pause" { send(dir,19)?;write("$dir/paused","1")? }
     else if cmd=="unpause" { send(dir,18)?;std.sys.Fs.remove("$dir/paused") ?? () }
-    else if cmd=="rm" { erase(dir)? }
+    else if cmd=="rm" { erase(base,dir)? }
     else if cmd!="stop" { fail problem("unknown command: $cmd") }
     say(name)
     0

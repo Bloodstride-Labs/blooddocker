@@ -40,6 +40,33 @@ priv fn running(dir: str) -> i32 needs { Kernel, std.sys.Fs, std.sys.ProcSys } {
     pid
 }
 
+// Exit publication and the final close of the supervisor's file descriptors
+// are separate kernel operations. Observe the lock itself before reusing
+// or deleting state. Never wait on a live workload or steal its lock.
+priv fn live_lock(dir: str) -> i32 needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let fd=Kernel.open(z("$dir/live.lock"),0x80042,384)
+    check(fd>=0,"cannot open container lock")?
+    errdefer close_fd(fd)
+    for _i in 0..200u64 {
+        if Kernel.lock(fd,6)==0 { return fd }
+        check(running(dir)==0,"container is running")?
+        let _=Kernel.sleep(10000)
+    }
+    fail problem("container cleanup still in progress")
+}
+
+priv fn wait_status(dir: str) -> u64 needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let idle=0u64
+    while !exists("$dir/exit") {
+        if running(dir)==0 {
+            check(exists("$dir/process") && idle<200,"no exit status available")?
+            idle+=1
+        } else { idle=0 }
+        let _=Kernel.sleep(10000)
+    }
+    number(read("$dir/exit")?)?
+}
+
 priv fn send(dir: str, signal: i32) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     let pid=running(dir)
     check(pid>1,"container is not running")?
@@ -229,7 +256,7 @@ priv fn start(base: str, name: str, detach: bool) -> u8 needs { Kernel, std.sys.
     let dir=container(base,name)?
     let cfg=load("$dir/config.json")?
     check(running(dir)==0,"container already running")?
-    let fd=lock_path("$dir/live.lock")?
+    let fd=live_lock(dir)?
     defer close_fd(fd)
     std.sys.Fs.remove("$dir/paused") ?? ()
     if exists("$dir/exit") { std.sys.Fs.remove("$dir/exit") ?? () }
