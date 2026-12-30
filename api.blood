@@ -179,7 +179,7 @@ priv fn image_record(path: str) -> str needs { Kernel, std.sys.Fs, std.sys.ProcS
     "{\"Created\":$created,\"Size\":$size,\"VirtualSize\":$size,\"Id\":\"sha256:$id\",\"RepoTags\":[\"$tag\"],\"RepoDigests\":[],\"Os\":\"linux\",\"Architecture\":\"amd64\",\"Config\":{\"Cmd\":$cmd,\"Entrypoint\":$entry,\"Env\":$env,\"Labels\":{}}}"
 }
 
-priv fn api_create(base: str, request: Request, doc: std.json.Value) -> str needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+priv fn api_create(base: str, request: Request, doc: std.json.Value, filter: u64) -> str needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
     let tag=string(doc,"Image")
     let path=image_path(base,tag)?
     let cfg=load("$path/config.json")?
@@ -228,6 +228,9 @@ priv fn api_create(base: str, request: Request, doc: std.json.Value) -> str need
     if field(host,"AutoRemove").as_bool() ?? false {
         let location=container(base,name)?
         temporary("$location/auto","1")?
+        if (field(doc,"AttachStdout").as_bool() ?? false) || (field(doc,"AttachStderr").as_bool() ?? false) {
+            stage_start(base,name,location,cfg,filter)
+        }
     }
     resource_id(container(base,name)?)?
 }
@@ -281,7 +284,7 @@ priv fn handle(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, st
         return
     }
     if get && path=="/version" {
-        reply(fd,"{\"Version\":\"0.3.0\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.44\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"Platform\":{\"Name\":\"Blooddocker\"}}")
+        reply(fd,"{\"Version\":\"0.3.1\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.44\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"Platform\":{\"Name\":\"Blooddocker\"}}")
         return
     }
     if get && path=="/info" {
@@ -290,7 +293,7 @@ priv fn handle(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, st
         for n in names { if running("$base/containers/$n")>0 { mut_count+=1 } }
         let total=names.len()
         let images=directories("$base/images")?.len()
-        reply(fd,"{\"Name\":\"blooddocker\",\"ServerVersion\":\"0.3.0\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"Containers\":$total,\"ContainersRunning\":$mut_count,\"Images\":$images,\"Driver\":\"copy\",\"DockerRootDir\":${std.json.encode(base)}}")
+        reply(fd,"{\"Name\":\"blooddocker\",\"ServerVersion\":\"0.3.1\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"Containers\":$total,\"ContainersRunning\":$mut_count,\"Images\":$images,\"Driver\":\"copy\",\"DockerRootDir\":${std.json.encode(base)}}")
         return
     }
     if get && (path=="/containers/json" || path=="/images/json") {
@@ -324,7 +327,7 @@ priv fn handle(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, st
         let image=string(obj,"Image")
         let source=image_dir(base,image)?
         if !exists("$source/config.json") { error_reply(fd,404,"No such image: $image");return }
-        let id=api_create(base,req,obj)?
+        let id=api_create(base,req,obj,filter)?
         respond(fd,201,"application/json","{\"Id\":\"$id\",\"Warnings\":[]}")
         return
     }
@@ -400,9 +403,9 @@ priv fn serve(base: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.St
     if exists(path) { std.sys.Fs.remove(path) ?? () }
     check(Kernel.bind(fd,addr,110)==0 && Kernel.listen(fd,64)==0,"cannot bind Unix socket")?
     say("Listening on unix://$path")
-    let filter=policy()?
-    defer Kernel.sc_release(filter)
-    run_pool(base,fd,lock,filter)?
+    let filter=compiled_policy()?
+    defer { let _=Kernel.unmap(filter.address,filter.size) }
+    run_pool(base,fd,lock,filter.address)?
 }
 
 priv fn connection(base: str, peer: i32, filter: u64) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } {
@@ -491,13 +494,23 @@ priv fn exec_api(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, 
     check(parts.len()==4 && parts[2].len()==64,"invalid exec request")?
     let key=checked(parts[2])?
     let root="$base/tmp/exec-${key[0..32]}/$key"
+    let inspect=req.method=="GET" && parts[3]=="json"
+    let result=if inspect { std.sys.Fs.read_text("$root.status") ?? "" } else { "" }
+    // Completed jobs only need their immutable container ID and exit code.
+    // Keep the original request locked for duplicate-start prevention.
+    if inspect && result.len()>65 {
+        let id=result[0..64].clone()
+        check(id.starts_with(key[0..32]) && valid(id) && result.byte(64)==32,"invalid execution status")?
+        let code=number(result[65..result.len()].clone())?
+        reply(fd,"{\"ID\":\"$key\",\"ContainerID\":\"$id\",\"ExitCode\":$code,\"Running\":false,\"ProcessConfig\":{}}")
+        return
+    }
     if !exists(root) { error_reply(fd,404,"execution request not found");return }
     let payload=read(root)?
     let job=try { std.json.decode<Execution>(payload)? } catch { _ => fail problem("invalid execution request") }
     let dir=container(base,job.name)?
     check(resource_id(dir)?==job.id,"container replaced")?
-    if req.method=="GET" && parts[3]=="json" {
-        let result=std.sys.Fs.read_text("$root.status") ?? ""
+    if inspect {
         let live=result.is_empty()
         let status=if live { 0u64 } else { number(result)? }
         let id=job.id
@@ -543,6 +556,6 @@ priv fn exec_api(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, 
     forward_output(fd,pipe[0])
     close_fd(pipe[0])
     let code=wait_for(child)
-    temporary("$root.pending","$code")?
+    temporary("$root.pending","${job.id} $code")?
     move_to("$root.pending","$root.status")?
 }

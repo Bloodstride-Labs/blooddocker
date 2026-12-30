@@ -10,7 +10,7 @@
   <a href="https://github.com/Bloodstride-Labs/blooddocker/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-b2142a" alt="MIT"></a>
 </p>
 
-**Experimental 0.3.0 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
+**Experimental 0.3.1 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
 
 [Rootless](#rootless-mode) · [Desktop](#desktop) · [Timings](benchmarks/README.md) · [Build](#build) · [Try it offline](#try-it-offline) · [Run a web service](#run-a-web-service) · [Use the Docker CLI](#use-the-docker-cli) · [Compatibility](#compatibility) · [Contribute](CONTRIBUTING.md)
 
@@ -22,7 +22,7 @@ Download `blooddocker-linux-amd64` from a successful [main branch build](https:/
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./blooddocker_0.3.0_amd64.deb
+sudo apt install ./blooddocker_0.3.1_amd64.deb
 blooddocker version
 sudo blooddocker bootstrap
 sudo blooddocker run --rm busybox echo hello
@@ -56,17 +56,17 @@ The default user store is ~/.local/share/blooddocker. Select another private abs
 
 The [rootless tests](tests/rootless.sh) cover an offline BusyBox image, UID and GID mapping, PID 1, dropped capabilities, a read-only root, volume persistence and the Docker client. The [guest test](tests/rootless-vm.sh) boots an isolated Linux kernel in QEMU without a network adapter or host disk. It assigns test-only subordinate ranges in the guest and runs the checks under UID 1000. It exercises the filesystem copy fallback when OverlayFS is unavailable. Rootless resource limits need delegated cgroup controllers and are not covered by that check.
 
-## Same Docker client
+## Rootless performance
 
-The [same-client report](benchmarks/README.md) compares the privileged 0.2.3 build with Kiri and the previous 0.2.1 release on one WSL2 host. Cells show median / p95 in milliseconds for 303 measured commands. Both engines used Docker CLI 29.1.3. Lower values are faster.
+All three servers used the same Docker CLI 29.1.3 binary. Each cell shows the median / nearest-rank p95 in milliseconds over three 101-sample rounds on a single WSL2 host. Lower values are faster. The benchmark checked both UID and GID mappings on the running Blooddocker servers.
 
-| Workload | Blooddocker 0.3.0 | Kiri 0.3.0 | Blooddocker 0.2.1 | Median reduction vs Kiri | Faster pairs |
+| Workload | Rootless 0.3.1 | Kiri 0.3.0 | Rootless 0.3.0 | Median reduction vs Kiri | Faster pairs |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Run true | 46.52 / 60.35 | 49.15 / 64.23 | 50.71 / 78.42 | 5.35% | 214 / 303 |
-| Write 1 MiB | 51.43 / 65.01 | 54.46 / 66.66 | 59.97 / 82.35 | 5.56% | 196 / 303 |
-| Exec echo | 28.98 / 38.57 | 29.68 / 40.97 | 31.00 / 40.43 | 2.36% | 181 / 303 |
+| Run true | 49.11 / 67.26 | 53.78 / 68.90 | 57.14 / 75.75 | 8.69% | 218 / 303 |
+| Write 1 MiB | 52.19 / 74.17 | 54.64 / 77.01 | 59.56 / 82.47 | 4.48% | 200 / 303 |
+| Exec echo | 33.15 / 45.08 | 33.68 / 45.41 | 33.16 / 43.87 | 1.56% | 170 / 303 |
 
-See the [raw results and reproduction steps](benchmarks/README.md) for the three individual rounds and their limitations.
+The exec difference was small and the older Blooddocker release had a lower exec p95. The write median favored Kiri in the middle round. These results are specific to this host and image. See the [raw data and method](benchmarks/README.md).
 
 ## Desktop
 
@@ -75,7 +75,7 @@ See the [raw results and reproduction steps](benchmarks/README.md) for the three
 Install the optional GTK 3 package alongside the CLI in a disposable Ubuntu graphical VM or Ubuntu WSL2 with WSLg. Start the desktop as your ordinary login. A terminal asks sudo for a short-lived authorization to run engine commands. The GUI uses the default local store. The package does not create a VM, start a background service or change Docker contexts.
 
 ~~~sh
-sudo apt install ./blooddocker_0.3.0_amd64.deb ./blooddocker-desktop_0.3.0_amd64.deb
+sudo apt install ./blooddocker_0.3.1_amd64.deb ./blooddocker-desktop_0.3.1_amd64.deb
 blooddocker-desktop
 ~~~
 

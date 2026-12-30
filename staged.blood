@@ -1,0 +1,79 @@
+namespace blooddocker
+
+// Stage private namespaces and a disposable overlay during client attach.
+// A staged process is a single-use supervisor. It executes no image code
+// or volume, port or network setup with external effects before start.
+priv fn stage_start(base: str, name: str, dir: str, cfg: Config, filter: u64) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } {
+    let path="$dir/start.sock"
+    if path.len()>106 || cfg.net!="none" || !cfg.ports.is_empty() || !cfg.mounts.is_empty() || !exists("$dir/lower") { return }
+    let slot=for i in 0..8u64 {
+        let token=lock_path("$base/standby-$i.lock") ?? -1
+        if token>=0 { break token }
+    } else { -1i32 }
+    if slot<0 { return }
+    defer close_fd(slot)
+    let live=lock_path("$dir/live.lock") ?? -1
+    if live<0 { return }
+    defer close_fd(live)
+    let listener=Kernel.socket(1,0x80001,0)
+    if listener<0 { return }
+    defer close_fd(listener)
+    if Kernel.bind(listener,local_address(path),110)!=0 { return }
+    if Kernel.listen(listener,1)!=0 { std.sys.Fs.remove(path) ?? ();return }
+    let pid=Kernel.fork()
+    if pid<0 { std.sys.Fs.remove(path) ?? ();return }
+    if pid>0 { return }
+    // These descriptors were opened in increasing order. Drop the
+    // original API connection, unrelated locks and the worker pipe.
+    if slot>3 { let _=Kernel.close_range(3,(slot-1).to_u32(),0) }
+    if live>slot+1 { let _=Kernel.close_range((slot+1).to_u32(),(live-1).to_u32(),0) }
+    if listener>live+1 { let _=Kernel.close_range((live+1).to_u32(),(listener-1).to_u32(),0) }
+    let _=Kernel.close_range((listener+1).to_u32(),4294967295,0)
+    let _=Kernel.session()
+    let lease=workspace(base,dir,cfg,true) ?? -1
+    let watch: Vec<i32> = [listener,1]
+    if lease<0 || Kernel.poll(mut watch,1,1500)<=0 {
+        std.sys.Fs.remove(path) ?? ()
+        Kernel.halt(0)
+    }
+    let peer=Kernel.accept(listener,0,0,0x80000)
+    std.sys.Fs.remove(path) ?? ()
+    close_fd(listener)
+    close_fd(slot)
+    if peer<0 || !output(peer,b"R") || !confirm(peer,83,1500) { Kernel.halt(0) }
+    let log=Kernel.open(z("$dir/log"),0x80441,384)
+    let input=Kernel.open(z("/dev/null"),0x80000,0)
+    if log<0 || input<0 || Kernel.redirect(input,0)!=0 || Kernel.redirect(log,1)!=1 || Kernel.redirect(log,2)!=2 {
+        lifecycle(dir,"exit","125") ?? ()
+        Kernel.halt(125)
+    }
+    close_fd(input)
+    close_fd(log)
+    let code=try { launch_workspace(base,dir,name,cfg,filter,peer,lease)? } catch {
+        Problem { message } => { std.sys.Stdio.eprintln("blooddocker: $message");125u8 }
+    }
+    lifecycle(dir,"exit","$code") ?? ()
+    close_fd(live)
+    close_fd(peer)
+    Kernel.halt(code.to_i32())
+}
+
+priv fn confirm(fd: i32, expected: u8, ms: i32) -> bool needs { Kernel } {
+    let ready: Vec<i32> = [fd,1]
+    let byte=Vec.filled<u8>(1,0)
+    Kernel.poll(mut ready,1,ms)>0 && Kernel.read_fd(fd,mut byte,1)==1 && byte[0]==expected
+}
+
+// A caller may fall back only before sending S. Once the start has been
+// submitted, a missing acknowledgement is an error, never a second launch.
+priv fn rendezvous(dir: str, start_it: bool) -> bool needs { Kernel } fails { Problem } {
+    let path="$dir/start.sock"
+    if path.len()>106 { return false }
+    let peer=Kernel.socket(1,0x80001,0)
+    if peer<0 { return false }
+    defer close_fd(peer)
+    if Kernel.connect(peer,local_address(path),110)!=0 || !confirm(peer,82,1800) { return false }
+    if !start_it { let _=output(peer,b"C");return false }
+    check(output(peer,b"S") && confirm(peer,49,5000),"start failed: inspect logs")?
+    true
+}
