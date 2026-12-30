@@ -1,17 +1,17 @@
 namespace blooddocker
 
 priv fn help() needs { Kernel, std.sys.Stdio, std.sys.ProcSys } {
-    say("blooddocker 0.1.0  |  Linux container engine")
+    say("blooddocker 0.2.0  |  Linux container engine")
     say("  bootstrap [IMAGE]                  make a local BusyBox image")
     say("  pull IMAGE[:TAG]                   fetch a public Docker Hub image")
     say("  import ROOTFS TAG [COMMAND...]     import a trusted directory")
     say("  build -t TAG [--target STAGE] [CONTEXT]")
     say("  images | tag IMAGE TAG | rmi IMAGE")
     say("  create|run [OPTIONS] IMAGE [COMMAND...]")
-    say("    --name NAME  -d  --rm  -e K=V  -v VOLUME:/path[:ro]")
+    say("    --name NAME  -d  --rm  --pull=never  -e K=V  -v VOLUME:/path[:ro]")
     say("    -p HOST:PORT  --network none|host|container:NAME  -w /dir  --user UID  --read-only")
     say("    --cpus N  --memory BYTES  --pids-limit N  --entrypoint PATH")
-    say("  ps [-a] | stats NAME | port NAME | inspect NAME | logs NAME | wait NAME")
+    say("  ps [-a] | stats NAME | port NAME | inspect NAME | logs [--tail N] NAME | wait NAME")
     say("  start|stop|restart|kill|pause|unpause|rm NAME")
     say("  exec NAME COMMAND... | commit NAME IMAGE | export NAME TAR")
     say("  volume create|inspect|rm NAME | volume ls")
@@ -21,6 +21,10 @@ priv fn help() needs { Kernel, std.sys.Stdio, std.sys.ProcSys } {
 }
 
 priv fn create(base: str, name: str, cfg: Config) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    prepare(base,name,cfg,false)?
+}
+
+priv fn prepare(base: str, name: str, cfg: Config, transient: bool) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     let dir=container(base,name)?
     check(name.len()<=63,"container name too long")?
     check(!cfg.entry.is_empty() || !cfg.cmd.is_empty(),"image requires a command")?
@@ -35,10 +39,31 @@ priv fn create(base: str, name: str, cfg: Config) needs { Kernel, std.sys.Proces
     let tmp=stage_dir(base)?
     defer discard(tmp)
     check(!exists(dir),"container already exists: $name")?
-    copy_tree("$src/rootfs","$tmp/rootfs")?
-    write("$tmp/config.json",std.json.encode(cfg))?
-    write("$tmp/id",new_id()?)?
-    write("$tmp/created","${Kernel.now(0)}")?
+    if transient && !base.contains(",") && !base.contains(":") && !base.contains("\\") {
+        fresh("$tmp/rootfs")?
+        fresh("$tmp/upper")?
+        // The overlay root inherits the upper directory's owner and mode.
+        let meta=Vec.filled<u8>(256,0)
+        check(Kernel.statx(-100,z("$src/rootfs"),256,27,mut meta)==0 && (meta[0]&27)==27,"base metadata unavailable")?
+        let uid=0u32
+        let gid=0u32
+        for k in 0..4u64 {
+            uid=(uid<<8)|meta[23-k].to_u32()
+            gid=(gid<<8)|meta[27-k].to_u32()
+        }
+        let bits=(meta[28].to_u32()|(meta[29].to_u32()<<8))&4095
+        check(Kernel.owner(z("$tmp/upper"),uid,gid)==0 && Kernel.permissions(z("$tmp/upper"),bits)==0,"upper permissions failed")?
+        fresh("$tmp/work")?
+        temporary("$tmp/lower",read("$src/id")?)?
+        temporary("$tmp/config.json",std.json.encode(cfg))?
+        temporary("$tmp/id",new_id()?)?
+        temporary("$tmp/created","${Kernel.now(0)}")?
+    } else {
+        copy_tree("$src/rootfs","$tmp/rootfs")?
+        write("$tmp/config.json",std.json.encode(cfg))?
+        write("$tmp/id",new_id()?)?
+        write("$tmp/created","${Kernel.now(0)}")?
+    }
     move_to(tmp,dir)?
 }
 
@@ -52,7 +77,7 @@ priv fn status(dir: str) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } {
     "created"
 }
 
-priv fn erase(base: str, dir: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+priv fn erase(base: str, dir: str) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     let lock=live_lock(dir)?
     defer close_fd(lock)
     check(running(dir)==0,"stop the container before removing")?
@@ -61,7 +86,9 @@ priv fn erase(base: str, dir: str) needs { Kernel, std.sys.Process, std.sys.Fs, 
     // cleaning up. Concurrent listings must not see half-deleted state.
     let trash=stage_dir(base)?
     defer discard(trash)
+    let id=resource_id(dir)?
     move_to(dir,"$trash/container")?
+    discard("$base/tmp/exec-${id[0..32]}")
     remove("$trash/container")?
 }
 
@@ -71,6 +98,7 @@ priv fn options(base: str, args: Vec<str>, now: bool) -> u8 needs { Kernel, std.
     cfg.env=[]
     let detach=false
     let clean_up=false
+    let local_only=false
     let at=1u64
     let user=false
     let cwd=false
@@ -79,6 +107,7 @@ priv fn options(base: str, args: Vec<str>, now: bool) -> u8 needs { Kernel, std.
         let flag=args[at].clone()
         at+=1
         if flag=="--" { break }
+        if flag=="--pull=never" { local_only=true;continue }
         if flag=="--rm" { clean_up=true;continue }
         if flag=="--read-only" { cfg.readonly=true;continue }
         if flag=="-d" || flag=="--detach" { detach=true;continue }
@@ -105,7 +134,7 @@ priv fn options(base: str, args: Vec<str>, now: bool) -> u8 needs { Kernel, std.
     }
     check(!clean_up || (now && !detach),"--rm requires a foreground run")?
     let tag=require_arg(args,at)?
-    if !exists(image_dir(base,tag)?) { pull(base,tag)? }
+    if !local_only && !exists(image_dir(base,tag)?) { pull(base,tag)? }
     let source=image_path(base,tag)?
     let defaults=load("$source/config.json")?
     if !user { cfg.uid=defaults.uid }
@@ -116,7 +145,7 @@ priv fn options(base: str, args: Vec<str>, now: bool) -> u8 needs { Kernel, std.
     for value in env { set_env(mut cfg,value)? }
     cfg.image=tag.clone()
     cfg.cmd=if at+1<args.len() || entry { rest(args,at+1) } else { defaults.cmd.clone() }
-    create(base,name,cfg)?
+    prepare(base,name,cfg,clean_up)?
     if !now { say(name);return 0 }
     let code=start(base,name,detach)?
     if detach { say(name) }
@@ -157,7 +186,7 @@ priv fn volume(base: str,args: Vec<str>) needs { Kernel, std.sys.Fs, std.sys.Std
 
 priv fn dispatch(args: Vec<str>) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Problem } {
     if args.len()==0 || args[0]=="help" || args[0]=="--help" { help(); return 0 }
-    if args[0]=="version" || args[0]=="--version" { say("blooddocker 0.1.0"); return 0 }
+    if args[0]=="version" || args[0]=="--version" { say("blooddocker 0.2.0"); return 0 }
     let base=setup()?
     let cmd=args[0]
     if cmd=="compose" { compose(base,args)?;return 0 }
@@ -214,12 +243,13 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Kernel, std.sys.Process, std.sys.
         }
         return 0
     }
+    if cmd=="logs" { log_command(base,args)?;return 0 }
     let input_name=require_arg(args,1)?
     let name=input_name.clone()
     if cmd=="pull" { pull(base,name)?;return 0 }
     if cmd=="import" { import_tree(base,name,require_arg(args,2)?,rest(args,3))?;return 0 }
     if cmd=="tag" { snapshot(base,image_path(base,name)?,require_arg(args,2)?)?;return 0 }
-    if cmd=="rmi" { remove(image_path(base,name)?)?;say(name);return 0 }
+    if cmd=="rmi" { delete_image(image_path(base,name)?)?;say(name);return 0 }
     name=resolve(base,name)?
     check(!name.is_empty(),"no such container: $input_name")?
     let dir=container(base,name)?
@@ -250,11 +280,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Kernel, std.sys.Process, std.sys.
         say("{\"name\":\"$name\",\"state\":\"${status(dir)}\",\"pid\":${running(dir)},\"config\":$data}")
         return 0
     }
-    if cmd=="logs" {
-        if exists("$dir/log") { let _=invoke(["/bin/cat","$dir/log"],true)? }
-        return 0
-    }
     if cmd=="exec" { return enter(dir,rest(args,2))? }
+    if cmd=="commit" || cmd=="export" { check(!exists("$dir/lower"),"cannot snapshot an auto-removed container")? }
     if cmd=="commit" {
         let lock=live_lock(dir)?
         defer close_fd(lock)

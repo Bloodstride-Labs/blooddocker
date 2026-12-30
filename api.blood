@@ -10,16 +10,24 @@ struct Request {
 }
 
 priv fn receive(fd: i32) -> Request needs { Kernel } fails { Problem } {
-    let header=std.bytes.Bytes.new()
-    let one=Vec.filled<u8>(1,0)
-    let end=0u32
-    while end!=0x0d0a0d0a {
-        check(header.len()<16384,"headers too large")?
-        check(Kernel.read_fd(fd,mut one,1)==1,"incomplete headers")?
-        end=(end<<8)|one[0].to_u32()
-        header.push_byte(one[0])
+    // A read may end mid-delimiter or include part of the JSON body.
+    // Keep the over-read bytes and enforce the original hard header cap.
+    let buffer=Vec.filled<u8>(16384,0)
+    let used=0u64
+    let head=0u64
+    let delimiter=0u32
+    while head==0 {
+        check(used<16384,"headers too large")?
+        let n=Kernel.read_fd(fd,mut buffer[used..16384],16384-used)
+        check(n>0,"incomplete headers")?
+        let from=used
+        used+=n.to_u64()
+        for i in from..used {
+            delimiter=(delimiter<<8)|buffer[i].to_u32()
+            if delimiter==0x0d0a0d0a { head=i+1;break }
+        }
     }
-    let text=try { header.to_str()? } catch { _ => fail problem("bad request header") }
+    let text=try { std.text.from_utf8(buffer[0..head].to_vec())? } catch { _ => fail problem("bad request header") }
     let lines=text.split("\r\n")
     let request=lines[0].split(" ")
     check(request.len()==3 && request[1].starts_with("/"),"bad request line")?
@@ -36,7 +44,9 @@ priv fn receive(fd: i32) -> Request needs { Kernel } fails { Problem } {
     }
     check(length<=4194304,"body exceeds 4 MiB")?
     let bytes=Vec.filled<u8>(length,0)
-    let pos=0u64
+    let pos=used-head
+    check(pos<=length,"unexpected bytes after request")?
+    for i in 0..pos { bytes[i]=buffer[head+i] }
     while pos<length {
         let n=Kernel.read_fd(fd,mut bytes[pos..length],length-pos)
         check(n>0,"incomplete body")?
@@ -80,10 +90,18 @@ priv fn resource_id(path: str) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSy
     read("$path/id")?
 }
 
-priv fn new_id() -> str needs { Kernel, std.sys.Process, std.sys.ProcSys } fails { Problem } {
-    let a=capture(["/bin/cat","/proc/sys/kernel/random/uuid"])?
-    let b=capture(["/bin/cat","/proc/sys/kernel/random/uuid"])?
-    "$a$b".replace("-","")
+priv fn new_id() -> str needs { Kernel } fails { Problem } {
+    let random=Vec.filled<u8>(32,0)
+    check(Kernel.entropy(mut random,32,0)==32,"cannot allocate random id")?
+    let alphabet="0123456789abcdef"
+    let result=""
+    for c in random {
+        let a=(c>>4).to_u64()
+        let b=(c&15).to_u64()
+        result.push(alphabet[a..a+1])
+        result.push(alphabet[b..b+1])
+    }
+    result
 }
 
 priv fn resolve(base: str, key: str) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
@@ -192,26 +210,33 @@ priv fn api_create(base: str, request: Request) -> str needs { Kernel, std.sys.P
     cfg.pids=field(host,"PidsLimit").as_u64() ?? 0
     cfg.readonly=field(host,"ReadonlyRootfs").as_bool() ?? false
     cfg.mounts=strings(field(host,"Binds"))?
-    create(base,name,cfg)?
+    prepare(base,name,cfg,field(host,"AutoRemove").as_bool() ?? false)?
     if field(host,"AutoRemove").as_bool() ?? false {
         let location=container(base,name)?
-        write("$location/auto","1")?
+        temporary("$location/auto","1")?
     }
     resource_id(container(base,name)?)?
 }
 
-priv fn send_logs(fd: i32, dir: str, upgrade: bool) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+priv fn send_logs(fd: i32, dir: str, upgrade: bool, tail: str) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    // Pin the log file before replying to the attach handshake. A wait
+    // client may remove the name as soon as the workload exits.
+    let flags=if upgrade { 0x80040 } else { 0x80000 }
+    let mut_fd=Kernel.open(z("$dir/log"),flags,384)
+    defer close_fd(mut_fd)
+    if !upgrade && !tail.is_empty() && tail!="all" {
+        let _=number(tail)?
+        if mut_fd>=0 { position_log(mut_fd,tail,false)? }
+    }
     let suffix=if upgrade { "101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp" } else { "200 OK\r\nConnection: close" }
     check(output(fd,std.bytes.of_str("HTTP/1.1 $suffix\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n")),"closed socket")?
     if upgrade {
-        for _i in 0..3000u64 {
-            if exists("$dir/exit") || running(dir)>0 { break }
-            let _=Kernel.sleep(10000)
+        for _i in 0..120000u64 {
+            if exists("$dir/exit") || !exists("$dir/config.json") || running(dir)>0 { break }
+            let _=Kernel.sleep(250)
         }
     }
-    let mut_fd=Kernel.open(z("$dir/log"),0,0)
     if mut_fd<0 { return }
-    defer close_fd(mut_fd)
     let buf=Vec.filled<u8>(32768,0)
     loop {
         let got=Kernel.read_fd(mut_fd,mut buf,32768)
@@ -239,7 +264,7 @@ priv fn handle(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Process
         return
     }
     if get && path=="/version" {
-        reply(fd,"{\"Version\":\"0.1.0\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.44\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"Platform\":{\"Name\":\"Blooddocker\"}}")
+        reply(fd,"{\"Version\":\"0.2.0\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.44\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"Platform\":{\"Name\":\"Blooddocker\"}}")
         return
     }
     if get && path=="/info" {
@@ -248,7 +273,7 @@ priv fn handle(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Process
         for n in names { if running("$base/containers/$n")>0 { mut_count+=1 } }
         let total=names.len()
         let images=directories("$base/images")?.len()
-        reply(fd,"{\"Name\":\"blooddocker\",\"ServerVersion\":\"0.1.0\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"Containers\":$total,\"ContainersRunning\":$mut_count,\"Images\":$images,\"Driver\":\"copy\",\"DockerRootDir\":${std.json.encode(base)}}")
+        reply(fd,"{\"Name\":\"blooddocker\",\"ServerVersion\":\"0.2.0\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"Containers\":$total,\"ContainersRunning\":$mut_count,\"Images\":$images,\"Driver\":\"copy\",\"DockerRootDir\":${std.json.encode(base)}}")
         return
     }
     if get && (path=="/containers/json" || path=="/images/json") {
@@ -291,7 +316,7 @@ priv fn handle(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Process
     if delete && path.starts_with("/images/") {
         let tag=path[8..path.len()].clone().replace("%3A",":").replace("%2F","/")
         let src=image_path(base,tag)?
-        remove(src)?
+        delete_image(src)?
         reply(fd,"[{\"Untagged\":${std.json.encode(tag)}}]")
         return
     }
@@ -303,19 +328,18 @@ priv fn handle(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Process
         let op=require_arg(parts,3) ?? ""
         if post && op=="exec" { exec_create(base,fd,req,name)?;return }
         if get && op=="json" { reply(fd,record(base,name,true)?);return }
-        if get && op=="logs" { send_logs(fd,dir,false)?;return }
-        if post && op=="attach" { send_logs(fd,dir,true)?;return }
+        if get && op=="logs" { send_logs(fd,dir,false,query(req,"tail"))?;return }
+        if post && op=="attach" { send_logs(fd,dir,true,"")?;return }
         if post && op=="wait" {
             // Docker waits for HTTP headers before it sends the start request.
             let head="HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n"
             check(output(fd,std.bytes.of_str(head)),"wait client closed")?
             while !exists("$dir/exit") {
                 if !exists("$dir/config.json") { error_reply(fd,404,"already removed");return }
-                let _=Kernel.sleep(20000)
+                let _=Kernel.sleep(250)
             }
             let code=number(read("$dir/exit")?)?
             if exists("$dir/auto") {
-                let _=Kernel.sleep(100000)
                 erase(base,dir)?
             }
             let _=output(fd,std.bytes.of_str("{\"StatusCode\":$code}\n"))
@@ -375,7 +399,7 @@ priv fn volume_record(base: str, name: str) -> str fails { Problem } {
     "{\"Name\":\"$id\",\"Mountpoint\":$path,\"Driver\":\"local\",\"Scope\":\"local\",\"Labels\":{},\"Options\":{}}"
 }
 
-priv fn visit_volumes(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+priv fn visit_volumes(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
     if req.method=="GET" && req.path=="/volumes" {
         let data=Vec.new<str>()
         for v in directories("$base/volumes")? { data.push(volume_record(base,v)?) }
@@ -403,7 +427,7 @@ priv fn visit_volumes(base: str, fd: i32, req: Request) needs { Kernel, std.sys.
     respond(fd,204,"text/plain","")
 }
 
-priv fn exec_create(base: str, fd: i32, req: Request, name: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+priv fn exec_create(base: str, fd: i32, req: Request, name: str) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     let dir=container(base,name)?
     let pid=running(dir)
     check(pid>0,"container is stopped")?
@@ -412,20 +436,26 @@ priv fn exec_create(base: str, fd: i32, req: Request, name: str) needs { Kernel,
     check(string(obj,"User")=="" && string(obj,"WorkingDir")=="" && field(obj,"Env").len()==0 && !(field(obj,"Privileged").as_bool() ?? false),"exec uses the container user, environment and workdir")?
     let args=strings(field(obj,"Cmd"))?
     check(!args.is_empty(),"exec command is empty")?
-    let key=new_id()?
-    let root="$base/tmp/$key"
+    let id=resource_id(dir)?
+    let prefix=id[0..32].clone()
+    let group="$base/tmp/exec-$prefix"
+    if !exists(group) { fresh(group) ?? () }
+    let nonce=new_id()?
+    let key="$prefix${nonce[0..32]}"
+    let root="$group/$key"
     fresh(root)?
-    write("$root/container",name)?
-    write("$root/stamp",identity(pid))?
-    write("$root/args",std.json.encode(args))?
+    errdefer discard(root)
+    temporary("$root/container",name)?
+    temporary("$root/stamp",identity(pid))?
+    temporary("$root/args",std.json.encode(args))?
     respond(fd,201,"application/json","{\"Id\":\"$key\"}")
 }
 
-priv fn exec_api(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+priv fn exec_api(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
     let parts=req.path.split("/")
     check(parts.len()==4 && parts[2].len()==64,"invalid exec request")?
     let key=checked(parts[2])?
-    let root="$base/tmp/$key"
+    let root="$base/tmp/exec-${key[0..32]}/$key"
     let name=read("$root/container")?
     let dir=container(base,name)?
     if req.method=="GET" && parts[3]=="json" {
@@ -468,5 +498,6 @@ priv fn exec_api(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Proce
     }
     close_fd(pipe[0])
     let code=wait_for(child)
-    atomic("$root/exit","$code")?
+    temporary("$root/pending","$code")?
+    move_to("$root/pending","$root/exit")?
 }

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Blooddocker Desktop
+Comment=Manage trusted local containers
+Icon=/usr/share/blooddocker/desktop/blooddocker.png
+Exec=/usr/bin/blooddocker-desktop
+Terminal=true
+Categories=Development;System;

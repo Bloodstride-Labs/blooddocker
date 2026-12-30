@@ -22,7 +22,7 @@ jobs:
       - name: Install Linux tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clang lld libseccomp-dev busybox-static iproute2 umoci libarchive-tools jq yq
+          sudo apt-get install -y --no-install-recommends clang lld libseccomp-dev busybox-static iproute2 umoci libarchive-tools jq yq libgtk-3-dev xvfb xauth x11-utils fonts-dejavu-core
           docker --version
           test -x /usr/bin/yq
       - name: Verify compiler
@@ -32,12 +32,15 @@ jobs:
       - name: Build and test the Blood code
         run: sh scripts/build.sh
       - name: Build and verify the Ubuntu package
-        run: sh scripts/package.sh
+        run: |
+          sh scripts/package.sh
+          sh scripts/desktop.sh
       - name: Check Linux isolation, image operations and Docker CLI interoperability
         run: sudo timeout -k 10 180 bash tests/linux.sh "$PWD/out/blooddocker"
       - name: Verify the sample project
         run: |
-          sudo dpkg -i out/blooddocker_*_amd64.deb
+          sudo dpkg -i out/blooddocker_*_amd64.deb out/blooddocker-desktop_*_amd64.deb
+          sudo bash tests/desktop.sh
           cd /usr/share/blooddocker
           sudo timeout -k 10 90 bash "$GITHUB_WORKSPACE/tests/example.sh" /usr/bin/blooddocker
       - name: Check Docker Hub from a disposable store

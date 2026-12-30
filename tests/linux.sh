@@ -40,6 +40,16 @@ test "$("$bd" run --rm --user 1001 busybox id -u)" = 1001
   grep -q "NoNewPrivs:.*1" /proc/self/status &&
   grep -q "Seccomp:.*2" /proc/self/status && test ! -e /lab'
 "$bd" run --rm --read-only busybox sh -c '! touch /forbidden'
+"$bd" run --rm busybox sh -c 'echo private > /file'
+"$bd" run --rm busybox sh -c 'test ! -f /file'
+"$bd" run --rm --name transient busybox sleep 20 &
+once=$!
+for i in {1..200}; do [[ -f "$BLOODDOCKER_ROOT/containers/transient/process" ]] && break; sleep .02; done
+reject "$bd" rmi busybox
+"$bd" kill transient
+wait "$once" || test "$?" = 137
+test ! -d "$BLOODDOCKER_ROOT/containers/transient"
+reject "$bd" run --pull=never --rm -- unavailable:missing
 reject "$bd" create --name ../invalid busybox
 reject "$bd" run --rm --name noexec busybox /missing
 reject "$bd" create --name noports -p 65536:80 busybox
@@ -179,7 +189,7 @@ test "$(curl --silent --show-error --fail --unix-socket "$sock" http://localhost
 client() {
   timeout -k 2 20 docker --host "unix://$sock" "$@"
 }
-client version --format '{{.Server.Version}}' | grep -q '0.1.0'
+client version --format '{{.Server.Version}}' | grep -q '0.2.0'
 client image ls --format '{{.Repository}}' | grep -q busybox
 test "$(client run --rm docker.io/library/busybox:latest echo normalized)" = normalized
 client create --name batch busybox echo batch-result
@@ -187,6 +197,19 @@ client start batch
 test "$(client wait batch)" = 0
 test "$(client logs batch)" = batch-result
 test "$(client inspect --format '{{.State.Status}}' batch)" = exited
+python3 - "$bd" "$sock" "$BLOODDOCKER_ROOT/containers/batch/log" <<'PY'
+from pathlib import Path
+import subprocess, sys
+bd, sock, logfile = sys.argv[1:]
+for data in [b"", b"one\n\ntwo\n", b"first\n"+b"x"*65545+b"\nlast", b"end"]:
+    Path(logfile).write_bytes(data)
+    for n in [0,1,2,99]:
+        tail = b"".join(data.splitlines(True)[-n:]) if n else b""
+        for prefix in [[bd], ["docker", "--host", "unix://"+sock]]:
+            result = subprocess.check_output(prefix+["logs","--tail",str(n),"batch"])
+            assert result == tail, (prefix,n,len(result),len(tail))
+PY
+reject "$bd" logs --tail invalid batch
 client rm batch
 for i in {1..5}; do
   test "$(client run --rm --name attached busybox echo attached-result)" = attached-result

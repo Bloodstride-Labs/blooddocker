@@ -10,9 +10,9 @@
   <a href="https://github.com/Bloodstride-Labs/blooddocker/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-b2142a" alt="MIT"></a>
 </p>
 
-**Experimental 0.1.0 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
+**Experimental 0.2.0 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
 
-[Build](#build) · [Try it offline](#try-it-offline) · [Run a web service](#run-a-web-service) · [Use the Docker CLI](#use-the-docker-cli) · [Compatibility](#compatibility) · [Contribute](CONTRIBUTING.md)
+[Desktop](#desktop) · [Timings](benchmarks/README.md) · [Build](#build) · [Try it offline](#try-it-offline) · [Run a web service](#run-a-web-service) · [Use the Docker CLI](#use-the-docker-cli) · [Compatibility](#compatibility) · [Contribute](CONTRIBUTING.md)
 
 > **Use a disposable Linux VM with trusted inputs.** Blooddocker requires root in the VM. Read [SECURITY.md](SECURITY.md) before running it. Treat control-socket access as root access. This project is independent of Docker, Inc.
 
@@ -22,13 +22,28 @@ Download `blooddocker-linux-amd64` from a successful [main branch build](https:/
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./blooddocker_0.1.0_amd64.deb
+sudo apt install ./blooddocker_0.2.0_amd64.deb
 blooddocker version
 sudo blooddocker bootstrap
 sudo blooddocker run --rm busybox echo hello
 ~~~
 
 The package installs the CLI in /usr/bin and the examples in /usr/share/blooddocker/examples. Run the web and Compose commands from /usr/share/blooddocker when using the package. It leaves Docker contexts alone and starts no service. Use `blooddocker` in place of `./out/blooddocker` in the examples below. Skip bootstrap if the store already has the image. Uninstall with `sudo apt remove blooddocker`. Removing the package leaves the container store intact.
+
+## Desktop
+
+![Blooddocker Desktop with local containers and resource controls](desktop/preview.png)
+
+Install the optional GTK 3 package alongside the CLI in a disposable Ubuntu graphical VM or Ubuntu WSL2 with WSLg. Start the desktop as your ordinary login. A terminal asks sudo for a short-lived authorization to run engine commands. The GUI uses the default local store. The package does not create a VM, start a background service or change Docker contexts.
+
+~~~sh
+sudo apt install ./blooddocker_0.2.0_amd64.deb ./blooddocker-desktop_0.2.0_amd64.deb
+blooddocker-desktop
+~~~
+
+Select a container to start, stop, restart, pause, resume or view stats and recent logs. Refresh after external changes. The Images and Volumes tabs show local resources. With BusyBox bootstrapped, enter `busybox sleep 300` and choose **Run image**. Arguments are split on spaces, without shell quoting or expansion. This field accepts installed images only. If sudo authorization expires, reopen the terminal launcher. Do not grant permanent passwordless sudo.
+
+For a bounded log scan, use `sudo blooddocker logs --tail 40 NAME` or `docker logs --tail 40 NAME` against the local socket. The reverse scan uses a 32 KiB block. The desktop preview is limited to 60 lines and 64 KiB. A zero count produces no output.
 
 ## Build
 
@@ -46,6 +61,8 @@ sh scripts/build.sh
 sh scripts/package.sh  # optional Ubuntu package
 ./out/blooddocker version
 ~~~
+
+To compile the optional desktop, install libgtk-3-dev and run `sh scripts/desktop.sh` after the core build.
 
 The compiler script checks the release digest before unpacking it. The build writes the executable and checksum under out/. The distro's jq-based yq is used for YAML. JSON Compose files require no YAML converter.
 
@@ -155,7 +172,7 @@ The HTTP server implements a subset of the [Docker Engine API](https://docs.dock
 | Images | Bootstrap, import, pull, list, tag, commit, save, load, export, remove | Public Docker Hub Linux amd64 tags. No push, private login, multi-platform selection or incremental pull cache. Load expects the single-layer archive produced by save. |
 | Dockerfile | Multi-stage FROM, --target, COPY --from, WORKDIR, ENV, USER, RUN, CMD, ENTRYPOINT | No BuildKit, layer cache, build secrets, substitution or .dockerignore. Use a narrow context. |
 | Networking | Private loopback, shared container namespace, explicit host mode, loopback TCP publishing | No bridge, NAT, DNS service discovery or UDP forwarding. Default containers have no outgoing internet route. |
-| Storage | Independent filesystem copies and named volumes, read-only mounts, volume ls/create/inspect/rm | No overlay sharing or arbitrary host bind mounts |
+| Storage | Private OverlayFS for --rm with copy fallback, independent copies for retained containers and named volumes, read-only mounts, volume ls/create/inspect/rm | No snapshots of --rm containers or arbitrary host bind mounts |
 | Projects | Named YAML/JSON services, commands, environment, ports, named volumes, up/ps/down | A subset handled by the Blooddocker CLI. No general Docker Compose plugin compatibility, automatic dependency scheduling or health checks. |
 | Docker client | Ping, version, info, Docker Hub pull, image listing, create/start, non-interactive run, wait, logs, inspect, exec, basic volumes and removal | No events, streaming stats, interactive attach, full filtering or remote daemon transport |
 
@@ -177,4 +194,4 @@ sudo bash tests/example.sh "$PWD/out/blooddocker"
 sudo bash tests/registry.sh "$PWD/out/blooddocker"
 ~~~
 
-See [CI runs](https://github.com/Bloodstride-Labs/blooddocker/actions) and [contribution instructions](CONTRIBUTING.md).
+See [the benchmark results and raw data](benchmarks/README.md), [CI runs](https://github.com/Bloodstride-Labs/blooddocker/actions) and [contribution instructions](CONTRIBUTING.md).

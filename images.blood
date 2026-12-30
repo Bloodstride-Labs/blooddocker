@@ -62,8 +62,18 @@ priv fn publish(base: str, tag: str, stage: str, cfg: Config) needs { Kernel, st
     say(tag)
 }
 
-priv fn stage_dir(base: str) -> str needs { Kernel, std.sys.Process, std.sys.ProcSys } fails { Problem } {
-    capture(["/usr/bin/mktemp","-d","$base/tmp/stage.XXXXXXXXXX"])?
+priv fn stage_dir(base: str) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let path="$base/tmp/stage-${new_id()?}"
+    fresh(path)?
+    path
+}
+
+priv fn delete_image(src: str) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let lock=Kernel.open(z(src),0x90000,0)
+    check(lock>=0,"image not found")?
+    defer close_fd(lock)
+    check(Kernel.lock(lock,6)==0,"image is in use")?
+    remove(src)?
 }
 
 priv fn bootstrap(base: str, tag: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
