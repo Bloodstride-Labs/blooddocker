@@ -1,0 +1,332 @@
+namespace blooddocker
+
+priv fn lock_path(path: str) -> i32 needs { Kernel, std.sys.ProcSys } fails { Problem } {
+    let fd=Kernel.open(z(path),0x80042,384)
+    check(fd>=0,"cannot open lock")?
+    if Kernel.lock(fd,6)<0 {
+        let _=Kernel.close(fd)
+        fail problem("resource in use")
+    }
+    fd
+}
+
+priv fn close_fd(fd: i32) needs { Kernel } { let _=Kernel.close(fd) }
+
+priv fn wait_for(pid: i32) -> u8 needs { Kernel } {
+    let status=Vec.filled<i32>(1,0)
+    if Kernel.wait(pid,mut status,0)!=pid { return 125 }
+    let sig=status[0]&127
+    if sig!=0 { return (128+sig).to_u8() }
+    ((status[0]>>8)&255).to_u8()
+}
+
+priv fn identity(pid: i32) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } {
+    let stat=std.sys.Fs.read_text("/proc/$pid/stat") ?? ""
+    let parts=stat.split(") ")
+    if parts.len()<2 { return "" }
+    let fields=parts[parts.len()-1].split(" ")
+    if fields.len()<20 || fields[0]=="Z" { return "" }
+    "$pid ${fields[19]}"
+}
+
+priv fn running(dir: str) -> i32 needs { Kernel, std.sys.Fs, std.sys.ProcSys } {
+    let saved=std.sys.Fs.read_text("$dir/process") ?? ""
+    let parts=saved.split(" ")
+    if parts.len()!=2 { return 0 }
+    let n=number(parts[0]) ?? 0
+    if n<2 || n>2147483647 { return 0 }
+    let pid=n.to_i32()
+    if identity(pid)!=saved { return 0 }
+    pid
+}
+
+priv fn send(dir: str, signal: i32) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let pid=running(dir)
+    check(pid>1,"container is not running")?
+    let fd=Kernel.pidfd(pid,0)
+    check(fd>=0,"failed to open pidfd")?
+    defer close_fd(fd)
+    check(running(dir)==pid && Kernel.send_signal(fd,signal,0,0)==0,"cannot signal process")?
+}
+
+priv fn terminate(dir: str, seconds: u64) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    if running(dir)==0 { return }
+    send(dir,15)?
+    for i in 0..(seconds*20+40) {
+        if running(dir)==0 && exists("$dir/exit") { return }
+        if i==seconds*20 && running(dir)>0 { send(dir,9)? }
+        let _=Kernel.sleep(50000)
+    }
+    check(running(dir)==0,"container did not stop")?
+}
+
+priv fn secure_dir(root: str, path: str) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    check(path.starts_with("/") && clean(path),"need absolute container path")?
+    let current=root.clone()
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        check(part!="." && part!="..","invalid path component")?
+        current.push("/")
+        current.push(part)
+        if !exists(current) {
+            let prior=Kernel.mask(18)
+            let made=try { std.sys.Fs.create_dir_mode(current,493)?; true } catch {
+                std.sys.IoError { .. } => false
+            }
+            let _=Kernel.mask(prior)
+            check(made,"cannot create $current")?
+        }
+        let stat=try { std.sys.Fs.stat(current)? } catch { _ => fail problem("invalid mount target") }
+        check(stat.kind is .Dir,"expected directory, no symlinks: $current")?
+    }
+    current
+}
+
+priv fn mount_at(src: str, dst: str, fs: str, flags: u64, opts: str) needs { Kernel } fails { Problem } {
+    check(Kernel.mount(z(src),z(dst),z(fs),flags,z(opts))==0,"mount failed: $dst")?
+}
+
+priv fn jail(base: str, dir: str, name: str, cfg: Config) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let fs="$dir/rootfs"
+    mount_at(fs,fs,"",4096,"")?
+    let dev=secure_dir(fs,"/dev")?
+    let proc=secure_dir(fs,"/proc")?
+    let _=secure_dir(fs,cfg.cwd)?
+    mount_at("tmpfs",dev,"tmpfs",10,"size=8m,mode=755")?
+    for node in ["null","zero","urandom","random","full"] {
+        let to="$dev/$node"
+        write(to,"")?
+        mount_at("/dev/$node",to,"",4096,"")?
+    }
+    mount_at("proc",proc,"proc",15,"")?
+    for item in cfg.mounts {
+        let parts=item.split(":")
+        check(parts.len()==2 || (parts.len()==3 && parts[2]=="ro"),"volume requires name:/target[:ro]")?
+        let id=checked(parts[0])?
+        let src="$base/volumes/$id"
+        check(exists(src),"volume not found: $id")?
+        let dest=parts[1]
+        check(dest!="/" && !dest.starts_with("/proc") && !dest.starts_with("/dev") && !dest.contains("//"),"invalid volume target")?
+        let target=secure_dir(fs,dest)?
+        mount_at(src,target,"",4096,"")?
+        let mode=if parts.len()==3 { 1u64 } else { 0u64 }
+        mount_at("",target,"",4096|32|2|4|mode,"")?
+    }
+    let mode=if cfg.readonly { 1u64 } else { 0u64 }
+    mount_at("",fs,"",4096|32|2|4|mode,"")?
+    check(Kernel.hostname(z(name),name.len())==0,"hostname failed")?
+    check(Kernel.cd(z(fs))==0 && Kernel.root(z("."))==0,"chroot failed")?
+}
+
+priv fn launch(cfg: Config, argv: Vec<str>) needs { Kernel, std.sys.ProcSys } fails { Problem } {
+    check(argv.len()>0 && !argv[0].is_empty(),"missing command")?
+    check(Kernel.cd(z(cfg.cwd))==0,"cannot enter working directory")?
+    check(Kernel.clear_groups(0,0)==0,"cannot clear supplementary groups")?
+    check(Kernel.prctl(38,1,0,0,0)==0,"no_new_privs failed")?
+    for i in 0..64u64 {
+        if Kernel.prctl(23,i,0,0,0)<0 { break }
+        check(Kernel.prctl(24,i,0,0,0)==0,"cannot drop capability")?
+    }
+    check(Kernel.group(cfg.uid)==0 && Kernel.user(cfg.uid)==0,"cannot switch user")?
+    sandbox()?
+    let _=Kernel.mask(18)
+    check(Kernel.close_range(3,4294967295,4)==0,"cannot seal inherited descriptors")?
+    if argv[0].contains("/") {
+        let _=std.sys.ProcSys.execve(argv[0],argv,cfg.env) ?? -1
+    } else {
+        let path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        for pair in cfg.env {
+            if pair.starts_with("PATH=") { path=pair[5..pair.len()].clone() }
+        }
+        for folder in path.split(":") {
+            if folder.starts_with("/") {
+                let _=std.sys.ProcSys.execve("$folder/${argv[0]}",argv,cfg.env) ?? -1
+            }
+        }
+    }
+    fail problem("cannot execute ${argv[0]}")
+}
+
+priv fn child_fail(msg: str) needs { Kernel, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blooddocker: $msg")
+    Kernel.halt(125)
+}
+
+priv fn group_setup(pid: i32, cfg: Config) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    if cfg.pids==0 && cfg.memory==0 && cfg.cpu_quota==0 { return "" }
+    let cg="/sys/fs/cgroup/blooddocker-$pid"
+    fresh(cg)?
+    errdefer remove_group(cg)
+    if cfg.cpu_quota>0 {
+        check(exists("$cg/cpu.max"),"CPU controller unavailable")?
+        control("$cg/cpu.max","${cfg.cpu_quota} 100000")?
+    }
+    if cfg.memory>0 {
+        check(exists("$cg/memory.max"),"memory controller unavailable")?
+        control("$cg/memory.max","${cfg.memory}")?
+    }
+    if cfg.pids>0 {
+        check(exists("$cg/pids.max"),"pids controller unavailable")?
+        control("$cg/pids.max","${cfg.pids}")?
+    }
+    control("$cg/cgroup.procs","$pid")?
+    cg
+}
+
+priv fn supervise(base: str, dir: str, name: str, cfg: Config) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    validate_network(cfg)?
+    setup_network(base,cfg)?
+    check(Kernel.unshare(0x2c020000)==0,"unshare failed: Linux namespaces required")?
+    mount_at("none","/","",0x44000,"")?
+    let handshake=Vec.filled<i32>(2,0)
+    check(Kernel.pipe(mut handshake,0x80000)==0,"cannot create exec handshake")?
+    let gate=Vec.filled<i32>(2,0)
+    check(Kernel.pipe(mut gate,0x80000)==0,"cannot create start gate")?
+    let child=Kernel.fork()
+    check(child>=0,"fork failed")?
+    if child==0 {
+        close_fd(handshake[0])
+        close_fd(gate[1])
+        let ready=Vec.filled<u8>(1,0)
+        if Kernel.read_fd(gate[0],mut ready,1)!=1 { Kernel.halt(125) }
+        close_fd(gate[0])
+        try {
+            jail(base,dir,name,cfg)?
+            let argv=cfg.entry.clone()
+            for arg in cfg.cmd { argv.push(arg.clone()) }
+            launch(cfg,argv)?
+        } catch { Problem { message } => {
+            let _=Kernel.write_fd(handshake[1],b"!",1)
+            child_fail(message)
+        } }
+        Kernel.halt(125)
+    }
+    close_fd(handshake[1])
+    close_fd(gate[0])
+    let group=try { group_setup(child,cfg)? } catch {
+        Problem { message } => {
+            close_fd(gate[1])
+            let _=wait_for(child)
+            fail problem(message)
+        }
+    }
+    let stamp=identity(child)
+    let _=Kernel.write_fd(gate[1],b"1",1)
+    close_fd(gate[1])
+    // Do not expose a PID to exec until its chroot and execve have run.
+    let failed=Vec.filled<u8>(1,0)
+    let result=Kernel.read_fd(handshake[0],mut failed,1)
+    close_fd(handshake[0])
+    if result==0 {
+        atomic("$dir/process",stamp)?
+    }
+    let code=wait_for(child)
+    if !group.is_empty() { remove_group(group) }
+    code
+}
+
+priv fn start(base: str, name: str, detach: bool) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    let dir=container(base,name)?
+    let cfg=load("$dir/config.json")?
+    check(running(dir)==0,"container already running")?
+    let fd=lock_path("$dir/live.lock")?
+    defer close_fd(fd)
+    std.sys.Fs.remove("$dir/paused") ?? ()
+    if exists("$dir/exit") { std.sys.Fs.remove("$dir/exit") ?? () }
+    std.sys.Fs.remove("$dir/process") ?? ()
+    let supervisor=Kernel.fork()
+    check(supervisor>=0,"cannot start supervisor")?
+    if supervisor==0 {
+        if detach {
+            // Do not retain the control connection or a Compose project
+            // lock in a detached supervisor. Only the live lock survives.
+            if fd>3 { let _=Kernel.close_range(3,(fd-1).to_u32(),0) }
+            let _=Kernel.close_range((fd+1).to_u32(),4294967295,0)
+            let _=Kernel.session()
+            let log=Kernel.open(z("$dir/log"),0x441,384)
+            let input=Kernel.open(z("/dev/null"),0,0)
+            if log<0 || input<0 { Kernel.halt(125) }
+            let _=Kernel.redirect(input,0)
+            let _=Kernel.redirect(log,1)
+            let _=Kernel.redirect(log,2)
+        }
+        let code=try { supervise(base,dir,name,cfg)? } catch {
+            Problem { message } => { std.sys.Stdio.eprintln("blooddocker: $message"); 125u8 }
+        }
+        atomic("$dir/exit","$code") ?? ()
+        Kernel.halt(code.to_i32())
+    }
+    if !detach { return wait_for(supervisor) }
+    for _i in 0..500u64 {
+        if exists("$dir/exit") {
+            let code=read("$dir/exit")?
+            if code=="125" { fail problem("start failed: inspect logs for $name") }
+            return 0
+        }
+        if running(dir)>0 { return 0 }
+        let _=Kernel.sleep(10000)
+    }
+    fail problem("timed out waiting for supervisor")
+}
+
+priv fn enter(dir: str, argv: Vec<str>) -> u8 needs { Kernel, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    let cfg=load("$dir/config.json")?
+    let pid=running(dir)
+    check(pid>1 && !argv.is_empty(),"exec needs a running container and command")?
+    let root=Kernel.open(z("/proc/$pid/root"),0x90000,0)
+    check(root>=0,"cannot open container root")?
+    defer close_fd(root)
+    let handles=Vec.new<i32>()
+    for key in ["ipc","uts","net","pid","mnt"] {
+        if key=="net" && cfg.net=="host" { continue }
+        let handle=Kernel.open(z("/proc/$pid/ns/$key"),0x80000,0)
+        check(handle>=0,"namespace missing")?
+        handles.push(handle)
+    }
+    check(running(dir)==pid,"container changed")?
+    let child=Kernel.fork()
+    check(child>=0,"exec fork failed")?
+    if child>0 { return wait_for(child) }
+    if cfg.memory>0 || cfg.pids>0 || cfg.cpu_quota>0 {
+        if !join_group(pid) { child_fail("cannot join resource group") }
+    }
+    for handle in handles {
+        if Kernel.enter(handle,0)!=0 { child_fail("cannot enter container namespace") }
+    }
+    let forked=Kernel.fork()
+    if forked<0 { child_fail("exec fork failed") }
+    if forked>0 { Kernel.halt(wait_for(forked).to_i32()) }
+    if Kernel.fcd(root)!=0 || Kernel.root(z("."))!=0 { child_fail("cannot enter root") }
+    try { launch(cfg,argv)? } catch { Problem { message } => child_fail(message) }
+    Kernel.halt(125)
+    125
+}
+
+priv fn control(path: str, value: str) needs { Kernel } fails { Problem } {
+    let fd=Kernel.open(z(path),1,0)
+    check(fd>=0,"cannot open $path")?
+    defer close_fd(fd)
+    check(output(fd,std.bytes.of_str(value)),"cannot apply $path")?
+}
+
+priv fn join_group(pid: i32) -> bool needs { Kernel } {
+    try { control("/sys/fs/cgroup/blooddocker-$pid/cgroup.procs","0")?; true }
+    catch { Problem { .. } => false }
+}
+
+priv fn sandbox() needs { Kernel } fails { Problem } {
+    let ctx=Kernel.sc_init(0x7fff0000)
+    check(ctx!=0,"cannot initialize seccomp")?
+    defer Kernel.sc_release(ctx)
+    for name in ["mount","umount2","pivot_root","chroot","setns","unshare","bpf","ptrace","process_vm_readv","process_vm_writev","open_by_handle_at","init_module","finit_module","delete_module","kexec_load","kexec_file_load","reboot","keyctl","add_key","request_key","perf_event_open","userfaultfd","swapon","swapoff","iopl","ioperm","fsopen","fsmount","open_tree","move_mount","mount_setattr","io_uring_setup"] {
+        let nr=Kernel.sc_lookup(z(name))
+        if nr>=0 { check(Kernel.sc_rule(ctx,0x50001,nr,0)==0,"cannot set seccomp rule")? }
+    }
+    check(Kernel.sc_load(ctx)==0,"cannot install seccomp filter")?
+}
+priv fn remove_group(path: str) needs { Kernel } {
+    for _i in 0..30u64 {
+        if Kernel.rmdir(z(path))==0 { return }
+        let _=Kernel.sleep(10000)
+    }
+}

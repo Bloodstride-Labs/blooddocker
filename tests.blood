@@ -1,0 +1,60 @@
+namespace blooddocker
+
+test "store paths reject empty names and path traversal" {
+    for s in ["","-remove","../outside","/tmp","..",".","test/suffix","tag:1","two words"] {
+        assert !valid(s)
+    }
+    assert valid("cache-1.db")
+    assert container("/store","demo")?=="/store/containers/demo"
+    assert image_key("library/alpine:3.21")?=="library+alpine=3.21"
+    assert image_key("app")?==image_key("app:latest")?
+    assert (image_key("../x") ?? "invalid")=="invalid"
+}
+
+test "resource budgets and ports reject invalid input" {
+    assert quota("0.50")?==50000
+    assert quota("1.125")?==112500
+    assert (quota("0") ?? 0)==0
+    assert (quota("0.001") ?? 0)==0
+    assert memory("32m")?==33554432
+    assert memory("1g")?==1073741824
+    assert (memory("3x") ?? 0)==0
+    assert (port_number("65536") ?? 0)==0
+    let addr=loopback(port_number("8080")?)
+    assert addr[2]==31 && addr[3]==144 && addr[4]==127 && addr[7]==1
+}
+
+test "one environment value per key and JSON round trip" {
+    let cfg=blank("demo")
+    set_env(mut cfg,"MESSAGE=one")?
+    set_env(mut cfg,"MESSAGE=two=three")?
+    assert cfg.env.len()==3 && cfg.env[2]=="MESSAGE=two=three"
+    let saved=std.json.encode(cfg)
+    let restored=std.json.decode<Config>(saved)?
+    assert restored.image=="demo" && restored.env[2]=="MESSAGE=two=three"
+    assert restored.net=="none" && !restored.readonly
+}
+
+test "Dockerfile commands preserve argument boundaries" {
+    let exec=command_line("[\"echo\",\"a b\",\"c\"]")?
+    assert exec.len()==3 && exec[1]=="a b"
+    let shell=command_line("echo hello")?
+    assert shell.len()==3 && shell[0]=="/bin/sh"
+    assert absolute("/app","data/config")?=="/app/data/config"
+    assert absolute("/app","/tmp")?=="/tmp"
+    assert (absolute("/app","../outside") ?? "invalid")=="invalid"
+}
+
+test "OCI descriptors must use exactly 64 lower case hex digits" {
+    let ref="sha256:77ee183bb1d55aefdca59791b18b17e370bbd5c4ff7aec5b1cd65f1c41ad1654"
+    assert sha(ref)?.len()==64
+    assert (sha("sha256:../bad") ?? "")==""
+    assert (sha(ref.replace("77","zz")) ?? "")==""
+}
+
+test "query names are exact and do not consume another parameter" {
+    let req=Request { method:"POST",path:"/containers/create",query:"rename=b&name=a&tag=v%3A1",body:"" }
+    assert query(req,"name")=="a"
+    assert query(req,"tag")=="v:1"
+    assert query(req,"id")==""
+}

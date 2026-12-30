@@ -1,0 +1,126 @@
+namespace blooddocker
+
+priv fn words(line: str) -> Vec<str> {
+    let out=Vec.new<str>()
+    for s in line.replace("\t"," ").split(" ") {
+        if !s.is_empty() { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn command_line(value: str) -> Vec<str> fails { Problem } {
+    if value.starts_with("[") { return strings(json(value)?)? }
+    ["/bin/sh","-c",value.clone()]
+}
+
+priv fn absolute(cwd: str, path: str) -> str fails { Problem } {
+    check(clean(path) && !path.is_empty(),"invalid destination")?
+    let full=if path.starts_with("/") { path.clone() } else { "$cwd/$path" }
+    let items=Vec.new<str>()
+    for item in full.split("/") {
+        check(item!="..","parent traversal is not allowed")?
+        if item!="." && item!="" { items.push(item.clone()) }
+    }
+    let joined=std.text.join(items,"/")
+    "/$joined"
+}
+
+priv fn copy_context(fs: str, src: str, target: str, depth: u64) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Problem } {
+    check(depth<=48,"COPY nesting limit")?
+    let node=try { std.sys.Fs.stat(src)? } catch { _ => fail problem("COPY source does not exist: $src") }
+    if node.kind is .Dir {
+        let _=secure_dir(fs,target)?
+        let items=try { std.sys.Fs.list(src)? } catch { _ => fail problem("cannot read build context") }
+        for x in items {
+            check(!x.name.starts_with(".git") && x.name!=".env","exclude .git and .env from the build context")?
+            let child=absolute(target,x.name)?
+            copy_context(fs,"$src/${x.name}",child,depth+1)?
+        }
+        return
+    }
+    check(node.kind is .File,"COPY accepts regular files and directories only")?
+    let parts=target.split("/")
+    let parent=target[0..target.len()-parts[parts.len()-1].len()].clone()
+    let _=secure_dir(fs,parent)?
+    check(target!="/" && !exists("$fs$target"),"COPY requires a fresh file path: $target")?
+    let _=capture(["/usr/bin/cp","--remove-destination","--preserve=mode","--",src.clone(),"$fs$target"])?
+}
+
+priv fn build_image(base: str, root: str, tag: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Problem } {
+    let dest=image_dir(base,tag)?
+    check(!exists(dest),"tag already exists")?
+    let context=capture(["/usr/bin/realpath","-e","--",root.clone()])?
+    check(context!="/" && context!=base && !base.starts_with("$context/"),"invalid build context")?
+    check(!exists("$context/.dockerignore"),".dockerignore is unsupported; use a minimal build context")?
+    let source=read("$context/Dockerfile")?
+    let stage=stage_dir(base)?
+    defer discard(stage)
+    let dir="$stage/build"
+    fresh(dir)?
+    let fs="$dir/rootfs"
+    let cfg=blank(tag)
+    let ready=false
+    for line in source.lines() {
+        let text=line.trim()
+        if text.is_empty() || text.starts_with("#") { continue }
+        let tokens=words(text)
+        check(tokens.len()>=2,"incomplete Dockerfile instruction")?
+        let op=tokens[0]
+        let value=text[op.len()..text.len()].trim()
+        if op=="FROM" {
+            check(!ready && tokens.len()==2,"one FROM stage is supported")?
+            if value=="scratch" {
+                fresh(fs)?
+                let _=capture(["/usr/bin/chmod","755",fs.clone()])?
+            } else {
+                if !exists(image_dir(base,value)?) { pull(base,value)? }
+                let src=image_path(base,value)?
+                cfg=load("$src/config.json")?
+                copy_tree("$src/rootfs",fs)?
+            }
+            ready=true
+            continue
+        }
+        check(ready,"first instruction must be FROM")?
+        if op=="WORKDIR" {
+            cfg.cwd=absolute(cfg.cwd,value)?
+            let _=secure_dir(fs,cfg.cwd)?
+        } else if op=="ENV" {
+            check(tokens.len()==2,"ENV supports a single KEY=value per line")?
+            set_env(mut cfg,value)?
+        } else if op=="USER" {
+            let n=number(value)?
+            check(n<4294967295,"invalid UID")?
+            cfg.uid=n.to_u32()
+        } else if op=="CMD" { cfg.cmd=command_line(value)? }
+        else if op=="ENTRYPOINT" { cfg.entry=command_line(value)? }
+        else if op=="COPY" {
+            check(tokens.len()==3 && !tokens[1].starts_with("/") && !tokens[1].starts_with("--"),"COPY needs a relative source and a destination")?
+            let src=capture(["/usr/bin/realpath","-e","--","$context/${tokens[1]}"])?
+            check(src==context || src.starts_with("$context/"),"COPY cannot leave its context")?
+            let target=absolute(cfg.cwd,tokens[2])?
+            let info=try { std.sys.Fs.stat(src)? } catch { _ => fail problem("bad source") }
+            if info.kind is .File && (tokens[2].ends_with("/") || tokens[2]==".") {
+                let pieces=src.split("/")
+                target=absolute(target,pieces[pieces.len()-1])?
+            }
+            copy_context(fs,src,target,0)?
+        } else if op=="RUN" {
+            let temp=cfg.clone()
+            temp.entry=[]
+            temp.cmd=command_line(value)?
+            let child=Kernel.fork()
+            check(child>=0,"build fork failed")?
+            if child==0 {
+                let status=try { supervise(base,dir,"build",temp)? } catch { Problem { message } => { std.sys.Stdio.eprintln(message);125u8 } }
+                Kernel.halt(status.to_i32())
+            }
+            check(wait_for(child)==0,"RUN failed")?
+        } else { fail problem("unsupported instruction: $op") }
+    }
+    check(ready,"empty Dockerfile")?
+    let stage_image="$stage/image"
+    fresh(stage_image)?
+    move_to(fs,"$stage_image/rootfs")?
+    publish(base,tag,stage_image,cfg)?
+}

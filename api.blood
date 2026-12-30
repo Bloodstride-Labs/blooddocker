@@ -1,0 +1,472 @@
+namespace blooddocker
+
+// A local, owner-only Unix socket. Every accepted connection handles
+// one bounded request. Never listen on a remote TCP control address.
+struct Request {
+    method: str
+    path: str
+    query: str
+    body: str
+}
+
+priv fn receive(fd: i32) -> Request needs { Kernel } fails { Problem } {
+    let header=std.bytes.Bytes.new()
+    let one=Vec.filled<u8>(1,0)
+    let end=0u32
+    while end!=0x0d0a0d0a {
+        check(header.len()<16384,"headers too large")?
+        check(Kernel.read_fd(fd,mut one,1)==1,"incomplete headers")?
+        end=(end<<8)|one[0].to_u32()
+        header.push_byte(one[0])
+    }
+    let text=try { header.to_str()? } catch { _ => fail problem("bad request header") }
+    let lines=text.split("\r\n")
+    let request=lines[0].split(" ")
+    check(request.len()==3 && request[1].starts_with("/"),"bad request line")?
+    let length=0u64
+    let seen=false
+    for line in lines {
+        let lower=line.lower()
+        check(!lower.starts_with("transfer-encoding:"),"send Content-Length")?
+        if lower.starts_with("content-length:") {
+            check(!seen,"duplicate Content-Length")?
+            seen=true
+            length=number(line[15..line.len()].trim())?
+        }
+    }
+    check(length<=4194304,"body exceeds 4 MiB")?
+    let bytes=Vec.filled<u8>(length,0)
+    let pos=0u64
+    while pos<length {
+        let n=Kernel.read_fd(fd,mut bytes[pos..length],length-pos)
+        check(n>0,"incomplete body")?
+        pos+=n.to_u64()
+    }
+    let body=try { std.text.from_utf8(bytes)? } catch { _ => fail problem("expected UTF-8") }
+    let parts=request[1].split("?")
+    let mut_path=parts[0].clone()
+    if mut_path.starts_with("/v1.") {
+        let tail=mut_path[1..mut_path.len()].clone()
+        let idx=tail.find("/") ?? tail.len()
+        mut_path=tail[idx..tail.len()].clone()
+    }
+    let query=if parts.len()>1 { parts[1].clone() } else { "" }
+    Request { method:request[0].clone(),path:mut_path,query,body }
+}
+
+priv fn query(req: Request, key: str) -> str {
+    for arg in req.query.split("&") {
+        if arg.starts_with("$key=") {
+            let n=key.len()+1
+            return arg[n..arg.len()].clone().replace("%2F","/").replace("%3A",":").replace("%2f","/").replace("%3a",":")
+        }
+    }
+    ""
+}
+
+priv fn respond(fd: i32, status: u32, content: str, body: str) needs { Kernel } {
+    let phrase=if status==200 { "OK" } else if status==201 { "Created" } else if status==204 { "No Content" } else { "Error" }
+    let head="HTTP/1.1 $status $phrase\r\nContent-Type: $content\r\nApi-Version: 1.47\r\nOstype: linux\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n"
+    if output(fd,std.bytes.of_str(head)) { let _=output(fd,std.bytes.of_str(body)) }
+}
+
+priv fn reply(fd: i32, body: str) needs { Kernel } { respond(fd,200,"application/json",body) }
+priv fn error_reply(fd: i32, code: u32, msg: str) needs { Kernel } {
+    let quoted=std.json.encode(msg)
+    respond(fd,code,"application/json","{\"message\":$quoted}")
+}
+
+priv fn resource_id(path: str) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    read("$path/id")?
+}
+
+priv fn new_id() -> str needs { Kernel, std.sys.Process, std.sys.ProcSys } fails { Problem } {
+    let a=capture(["/bin/cat","/proc/sys/kernel/random/uuid"])?
+    let b=capture(["/bin/cat","/proc/sys/kernel/random/uuid"])?
+    "$a$b".replace("-","")
+}
+
+priv fn resolve(base: str, key: str) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let path=container(base,key)?
+    if exists("$path/config.json") { return key.clone() }
+    let hit=""
+    for name in directories("$base/containers")? {
+        let id=resource_id("$base/containers/$name")?
+        if id.starts_with(key) {
+            check(hit.is_empty(),"ambiguous container id")?
+            hit=name.clone()
+        }
+    }
+    hit
+}
+
+priv fn record(base: str, name: str, detail: bool) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let dir=container(base,name)?
+    let cfg=load("$dir/config.json")?
+    let id=resource_id(dir)?
+    let state=status(dir)
+    let pid=running(dir)
+    let image=std.json.encode(cfg.image)
+    let code=std.text.parse_u64(std.sys.Fs.read_text("$dir/exit") ?? "") ?? 0
+    let cmd=std.json.encode(cfg.cmd)
+    let env=std.json.encode(cfg.env)
+    let entry=std.json.encode(cfg.entry)
+    let cwd=std.json.encode(cfg.cwd)
+    let ports=Vec.new<str>()
+    let list=Vec.new<str>()
+    for bind in cfg.ports {
+        let pair=bind.split(":")
+        let host=port_number(pair[0])?
+        let port=port_number(pair[1])?
+        ports.push("\"$port/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"$host\"}]")
+        list.push("{\"IP\":\"127.0.0.1\",\"PrivatePort\":$port,\"PublicPort\":$host,\"Type\":\"tcp\"}")
+    }
+    let bindings=std.text.join(ports,",")
+    let published=std.text.join(list,",")
+    let common="\"Id\":\"$id\",\"Image\":$image,\"Labels\":{},\"Mounts\":[],\"NetworkSettings\":{\"Networks\":{},\"Ports\":{$bindings}}"
+    if detail {
+        let yes=pid>0
+        let frozen=state=="paused"
+        return "{$common,\"Name\":\"/$name\",\"State\":{\"Status\":\"$state\",\"Running\":$yes,\"Paused\":$frozen,\"Pid\":$pid,\"ExitCode\":$code},\"Config\":{\"Image\":$image,\"Cmd\":$cmd,\"Entrypoint\":$entry,\"Env\":$env,\"WorkingDir\":$cwd,\"Hostname\":\"$name\",\"Labels\":{}},\"HostConfig\":{\"NetworkMode\":\"${cfg.net}\"},\"GraphDriver\":{\"Name\":\"copy\",\"Data\":{}}}"
+    }
+    let created=read("$dir/created")?
+    let command=std.json.encode(std.text.join(cfg.cmd," "))
+    "{$common,\"Created\":$created,\"Names\":[\"/$name\"],\"Command\":$command,\"State\":\"$state\",\"Status\":\"$state\",\"Ports\":[$published]}"
+}
+
+priv fn image_record(path: str) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let cfg=load("$path/config.json")?
+    let tag=if cfg.image.contains(":") { cfg.image.clone() } else { "${cfg.image}:latest" }
+    let id=resource_id(path)?
+    let cmd=std.json.encode(cfg.cmd)
+    let env=std.json.encode(cfg.env)
+    let created=read("$path/created")?
+    let size=read("$path/size")?
+    let entry=std.json.encode(cfg.entry)
+    "{\"Created\":$created,\"Size\":$size,\"VirtualSize\":$size,\"Id\":\"sha256:$id\",\"RepoTags\":[\"$tag\"],\"RepoDigests\":[],\"Os\":\"linux\",\"Architecture\":\"amd64\",\"Config\":{\"Cmd\":$cmd,\"Entrypoint\":$entry,\"Env\":$env,\"Labels\":{}}}"
+}
+
+priv fn api_create(base: str, request: Request) -> str needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let doc=json(request.body)?
+    let tag=string(doc,"Image")
+    let path=image_path(base,tag)?
+    let cfg=load("$path/config.json")?
+    let name=query(request,"name")
+    if name.is_empty() { name="bd-${std.sys.Process.pid()}" }
+    let host=field(doc,"HostConfig")
+    check(!(field(host,"Privileged").as_bool() ?? false),"privileged mode unsupported")?
+    check(field(host,"CapAdd").len()==0 && field(host,"Devices").len()==0 && field(host,"Mounts").len()==0,"unsupported host access options")?
+    let bindings=field(host,"PortBindings")
+    if !bindings.is_null() {
+        for source in keys_of(bindings)? {
+            let key=source.split("/")
+            check(key.len()==2 && key[1]=="tcp","only TCP ports are supported")?
+            let internal=port_number(key[0])?
+            let pairs=field(bindings,source)
+            check(pairs.is_array() && pairs.len()==1,"one binding per TCP port is supported")?
+            let binding=pairs.at(0) ?? .Null
+            let ip=string(binding,"HostIp")
+            check(ip=="" || ip=="127.0.0.1","only loopback binding is supported")?
+            let external=port_number(string(binding,"HostPort"))?
+            cfg.ports.push("$external:$internal")
+        }
+    }
+    check(!(field(doc,"Tty").as_bool() ?? false),"TTY unavailable")?
+    let net=string(host,"NetworkMode")
+    cfg.net=if net.is_empty() || net=="default" { "none" } else { net.clone() }
+    let work=string(doc,"WorkingDir")
+    if work!="" { cfg.cwd=work.clone() }
+    let user=string(doc,"User")
+    if user!="" {
+        let uid=number(user)?
+        check(uid<4294967295,"bad uid")?
+        cfg.uid=uid.to_u32()
+    }
+    let command=strings(field(doc,"Cmd"))?
+    if !command.is_empty() { cfg.cmd=command.clone() }
+    let entry=strings(field(doc,"Entrypoint"))?
+    if !entry.is_empty() { cfg.entry=entry.clone() }
+    for s in strings(field(doc,"Env"))? { set_env(mut cfg,s)? }
+    cfg.memory=field(host,"Memory").as_u64() ?? 0
+    cfg.cpu_quota=(field(host,"NanoCpus").as_u64() ?? 0)/10000
+    cfg.pids=field(host,"PidsLimit").as_u64() ?? 0
+    cfg.readonly=field(host,"ReadonlyRootfs").as_bool() ?? false
+    cfg.mounts=strings(field(host,"Binds"))?
+    create(base,name,cfg)?
+    if field(host,"AutoRemove").as_bool() ?? false {
+        let location=container(base,name)?
+        write("$location/auto","1")?
+    }
+    resource_id(container(base,name)?)?
+}
+
+priv fn send_logs(fd: i32, dir: str, upgrade: bool) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let suffix=if upgrade { "101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp" } else { "200 OK\r\nConnection: close" }
+    check(output(fd,std.bytes.of_str("HTTP/1.1 $suffix\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n")),"closed socket")?
+    if upgrade {
+        for _i in 0..3000u64 {
+            if exists("$dir/exit") || running(dir)>0 { break }
+            let _=Kernel.sleep(10000)
+        }
+    }
+    let mut_fd=Kernel.open(z("$dir/log"),0,0)
+    if mut_fd<0 { return }
+    defer close_fd(mut_fd)
+    let buf=Vec.filled<u8>(32768,0)
+    loop {
+        let got=Kernel.read_fd(mut_fd,mut buf,32768)
+        if got==0 && upgrade && running(dir)>0 {
+            let _=Kernel.sleep(10000)
+            continue
+        }
+        if got<=0 { break }
+        let size=got.to_u32()
+        let frame: Vec<u8>=[1,0,0,0,0,0,(size>>8).to_u8(),(size&255).to_u8()]
+        if !output(fd,frame) || !output(fd,buf[0..got.to_u64()]) { break }
+    }
+}
+
+priv fn handle(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Problem } {
+    let path=req.path
+    if path=="/volumes" || path.starts_with("/volumes/") { visit_volumes(base,fd,req)?;return }
+    if path.starts_with("/exec/") { exec_api(base,fd,req)?;return }
+    let get=req.method=="GET"
+    let post=req.method=="POST"
+    let delete=req.method=="DELETE"
+    if path=="/_ping" {
+        let body=if req.method=="HEAD" { "" } else { "OK" }
+        respond(fd,200,"text/plain",body)
+        return
+    }
+    if get && path=="/version" {
+        reply(fd,"{\"Version\":\"0.1.0\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.44\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"Platform\":{\"Name\":\"Blooddocker\"}}")
+        return
+    }
+    if get && path=="/info" {
+        let names=directories("$base/containers")?
+        let mut_count=0u64
+        for n in names { if running("$base/containers/$n")>0 { mut_count+=1 } }
+        let total=names.len()
+        let images=directories("$base/images")?.len()
+        reply(fd,"{\"Name\":\"blooddocker\",\"ServerVersion\":\"0.1.0\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"Containers\":$total,\"ContainersRunning\":$mut_count,\"Images\":$images,\"Driver\":\"copy\",\"DockerRootDir\":${std.json.encode(base)}}")
+        return
+    }
+    if get && (path=="/containers/json" || path=="/images/json") {
+        let list=Vec.new<str>()
+        if path=="/images/json" {
+            for n in directories("$base/images")? { list.push(image_record("$base/images/$n")?) }
+        } else {
+            let all=query(req,"all")
+            for n in directories("$base/containers")? {
+                if all=="1" || all=="true" || running("$base/containers/$n")>0 { list.push(record(base,n,false)?) }
+            }
+        }
+        let items=std.text.join(list,",")
+        reply(fd,"[$items]")
+        return
+    }
+    if get && path.starts_with("/images/") && path.ends_with("/json") && path.len()>13 {
+        let tag=path[8..path.len()-5].clone().replace("%3A",":").replace("%2F","/")
+        let src=image_dir(base,tag)?
+        if !exists("$src/id") { error_reply(fd,404,"no such image");return }
+        reply(fd,image_record(src)?)
+        return
+    }
+    if post && path=="/containers/create" {
+        let image=string(json(req.body)?,"Image")
+        let source=image_dir(base,image)?
+        if !exists("$source/config.json") { error_reply(fd,404,"No such image: $image");return }
+        let id=api_create(base,req)?
+        respond(fd,201,"application/json","{\"Id\":\"$id\",\"Warnings\":[]}")
+        return
+    }
+    if post && path=="/images/create" {
+        let img=query(req,"fromImage")
+        let ref=query(req,"tag")
+        let tag=if ref.is_empty() { img.clone() } else { "$img:$ref" }
+        if !exists(image_dir(base,tag)?) { pull(base,tag)? }
+        reply(fd,"{\"status\":\"Available $tag\"}\n")
+        return
+    }
+    if delete && path.starts_with("/images/") {
+        let tag=path[8..path.len()].clone().replace("%3A",":").replace("%2F","/")
+        let src=image_path(base,tag)?
+        remove(src)?
+        reply(fd,"[{\"Untagged\":${std.json.encode(tag)}}]")
+        return
+    }
+    let parts=path.split("/")
+    if parts.len()>=3 && parts[1]=="containers" {
+        let name=resolve(base,parts[2])?
+        if name.is_empty() { error_reply(fd,404,"no such container");return }
+        let dir=container(base,name)?
+        let op=require_arg(parts,3) ?? ""
+        if post && op=="exec" { exec_create(base,fd,req,name)?;return }
+        if get && op=="json" { reply(fd,record(base,name,true)?);return }
+        if get && op=="logs" { send_logs(fd,dir,false)?;return }
+        if post && op=="attach" { send_logs(fd,dir,true)?;return }
+        if post && op=="wait" {
+            // Docker waits for HTTP headers before it sends the start request.
+            let head="HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n"
+            check(output(fd,std.bytes.of_str(head)),"wait client closed")?
+            while !exists("$dir/exit") {
+                if !exists("$dir/config.json") { error_reply(fd,404,"already removed");return }
+                let _=Kernel.sleep(20000)
+            }
+            let code=number(read("$dir/exit")?)?
+            let _=output(fd,std.bytes.of_str("{\"StatusCode\":$code}\n"))
+            if exists("$dir/auto") {
+                let _=Kernel.sleep(100000)
+                erase(dir) ?? ()
+            }
+            return
+        }
+        if post && (op=="pause"||op=="unpause") { let _=dispatch([op.clone(),name.clone()])? }
+        else if post && op=="start" { let _=start(base,name,true)? }
+        else if post && op=="stop" { terminate(dir,3)? }
+        else if post && op=="restart" { terminate(dir,3)?;let _=start(base,name,true)? }
+        else if post && op=="kill" { send(dir,9)? }
+        else if delete && parts.len()==3 {
+            let force=query(req,"force")
+            if force=="1"||force=="true" { terminate(dir,0)? }
+            erase(dir)?
+        } else { error_reply(fd,404,"unsupported operation");return }
+        respond(fd,204,"text/plain","")
+        return
+    }
+    error_reply(fd,404,"unsupported API endpoint")
+}
+
+priv fn serve(base: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Problem } {
+    let path="$base/engine.sock"
+    check(path.len()<=106,"socket path too long")?
+    let lock=lock_path("$base/engine.lock")?
+    defer close_fd(lock)
+    let fd=Kernel.socket(1,0x80001,0)
+    check(fd>=0,"socket failed")?
+    defer close_fd(fd)
+    let addr=Vec.filled<u8>(110,0)
+    addr[0]=1
+    for i in 0..path.len() { addr[i+2]=path.byte(i) }
+    if exists(path) { std.sys.Fs.remove(path) ?? () }
+    check(Kernel.bind(fd,addr,110)==0 && Kernel.listen(fd,64)==0,"cannot bind Unix socket")?
+    say("Listening on unix://$path")
+    let _=Kernel.ignore(17,1)
+    loop {
+        let peer=Kernel.accept(fd,0,0,0x80000)
+        if peer<0 { break }
+        let pid=Kernel.fork()
+        if pid==0 {
+            close_fd(fd)
+            close_fd(lock)
+            let _=Kernel.ignore(17,0)
+            try { handle(base,peer,receive(peer)?)? } catch {
+                Problem { message } => error_reply(peer,400,message)
+            }
+            close_fd(peer)
+            Kernel.halt(0)
+        }
+        close_fd(peer)
+    }
+}
+priv fn volume_record(base: str, name: str) -> str fails { Problem } {
+    let id=checked(name)?
+    let path=std.json.encode("$base/volumes/$id")
+    "{\"Name\":\"$id\",\"Mountpoint\":$path,\"Driver\":\"local\",\"Scope\":\"local\",\"Labels\":{},\"Options\":{}}"
+}
+
+priv fn visit_volumes(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    if req.method=="GET" && req.path=="/volumes" {
+        let data=Vec.new<str>()
+        for v in directories("$base/volumes")? { data.push(volume_record(base,v)?) }
+        let items=std.text.join(data,",")
+        reply(fd,"{\"Volumes\":[$items],\"Warnings\":[]}")
+        return
+    }
+    if req.method=="POST" && req.path=="/volumes/create" {
+        let doc=json(req.body)?
+        let driver=string(doc,"Driver")
+        check((driver==""||driver=="local") && field(doc,"DriverOpts").len()==0,"expected plain local volume")?
+        let value=string(doc,"Name")
+        let name=if value.is_empty(){new_id()?}else{checked(value)?}
+        if !exists("$base/volumes/$name") { fresh("$base/volumes/$name")? }
+        respond(fd,201,"application/json",volume_record(base,name)?)
+        return
+    }
+    let parts=req.path.split("/")
+    check(parts.len()==3,"missing volume name")?
+    let name=checked(parts[2])?
+    if !exists("$base/volumes/$name") { error_reply(fd,404,"no such volume");return }
+    if req.method=="GET" { reply(fd,volume_record(base,name)?);return }
+    check(req.method=="DELETE","unsupported volume action")?
+    volume(base,["volume","rm",name.clone()])?
+    respond(fd,204,"text/plain","")
+}
+
+priv fn exec_create(base: str, fd: i32, req: Request, name: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let dir=container(base,name)?
+    let pid=running(dir)
+    check(pid>0,"container is stopped")?
+    let obj=json(req.body)?
+    check(!(field(obj,"Tty").as_bool() ?? false) && !(field(obj,"AttachStdin").as_bool() ?? false),"exec supports non-interactive commands")?
+    check(string(obj,"User")=="" && string(obj,"WorkingDir")=="" && field(obj,"Env").len()==0 && !(field(obj,"Privileged").as_bool() ?? false),"exec uses the container user, environment and workdir")?
+    let args=strings(field(obj,"Cmd"))?
+    check(!args.is_empty(),"exec command is empty")?
+    let key=new_id()?
+    let root="$base/tmp/$key"
+    fresh(root)?
+    write("$root/container",name)?
+    write("$root/stamp",identity(pid))?
+    write("$root/args",std.json.encode(args))?
+    respond(fd,201,"application/json","{\"Id\":\"$key\"}")
+}
+
+priv fn exec_api(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    let parts=req.path.split("/")
+    check(parts.len()==4 && parts[2].len()==64,"invalid exec request")?
+    let key=checked(parts[2])?
+    let root="$base/tmp/$key"
+    let name=read("$root/container")?
+    let dir=container(base,name)?
+    if req.method=="GET" && parts[3]=="json" {
+        let live= !exists("$root/exit")
+        let status=number(std.sys.Fs.read_text("$root/exit") ?? "0")?
+        let id=resource_id(dir)?
+        reply(fd,"{\"ID\":\"$key\",\"ContainerID\":\"$id\",\"ExitCode\":$status,\"Running\":$live,\"ProcessConfig\":{}}")
+        return
+    }
+    check(req.method=="POST" && parts[3]=="start","unsupported exec action")?
+    let options=json(req.body)?
+    check(!(field(options,"Detach").as_bool() ?? false) && !(field(options,"Tty").as_bool() ?? false),"use plain docker exec")?
+    let lock=lock_path("$root/lock")?
+    defer close_fd(lock)
+    check(!exists("$root/exit") && running(dir)>0 && read("$root/stamp")?==identity(running(dir)),"stale exec")?
+    let args=strings(json(read("$root/args")?)?)?
+    let pipe=Vec.filled<i32>(2,0)
+    check(Kernel.pipe(mut pipe,0x80000)==0,"exec pipe failed")?
+    let child=Kernel.fork()
+    check(child>=0,"exec fork failed")?
+    if child==0 {
+        close_fd(pipe[0])
+        close_fd(fd)
+        let _=Kernel.redirect(pipe[1],1)
+        let _=Kernel.redirect(pipe[1],2)
+        close_fd(pipe[1])
+        let result=enter(dir,args) ?? 125
+        Kernel.halt(result.to_i32())
+    }
+    close_fd(pipe[1])
+    let head="HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n"
+    let _=output(fd,std.bytes.of_str(head))
+    let buf=Vec.filled<u8>(32768,0)
+    loop {
+        let got=Kernel.read_fd(pipe[0],mut buf,32768)
+        if got<=0 { break }
+        let size=got.to_u32()
+        let frame: Vec<u8>=[1,0,0,0,0,0,(size>>8).to_u8(),(size&255).to_u8()]
+        if !output(fd,frame) || !output(fd,buf[0..got.to_u64()]) { break }
+    }
+    close_fd(pipe[0])
+    let code=wait_for(child)
+    atomic("$root/exit","$code")?
+}

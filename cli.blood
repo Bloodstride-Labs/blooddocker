@@ -1,0 +1,286 @@
+namespace blooddocker
+
+priv fn help() needs { Kernel, std.sys.Stdio, std.sys.ProcSys } {
+    say("blooddocker 0.1.0  |  Linux container engine")
+    say("  bootstrap [IMAGE]                  make a local BusyBox image")
+    say("  pull IMAGE[:TAG]                   fetch a public Docker Hub image")
+    say("  import ROOTFS TAG [COMMAND...]     import a trusted directory")
+    say("  build -t TAG [CONTEXT]             build a Dockerfile")
+    say("  images | tag IMAGE TAG | rmi IMAGE")
+    say("  create|run [OPTIONS] IMAGE [COMMAND...]")
+    say("    --name NAME  -d  --rm  -e K=V  -v VOLUME:/path[:ro]")
+    say("    -p HOST:PORT  --network none|host|container:NAME  -w /dir  --user UID  --read-only")
+    say("    --cpus N  --memory BYTES  --pids-limit N  --entrypoint PATH")
+    say("  ps [-a] | stats NAME | port NAME | inspect NAME | logs NAME | wait NAME")
+    say("  start|stop|restart|kill|pause|unpause|rm NAME")
+    say("  exec NAME COMMAND... | commit NAME IMAGE | export NAME TAR")
+    say("  volume create|inspect|rm NAME | volume ls")
+    say("  save -o FILE IMAGE | load -i FILE")
+    say("  compose [-f FILE] up|down|ps|config")
+    say("  serve                              listen on a local Unix socket")
+}
+
+priv fn create(base: str, name: str, cfg: Config) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let dir=container(base,name)?
+    check(name.len()<=63,"container name too long")?
+    check(!cfg.entry.is_empty() || !cfg.cmd.is_empty(),"image requires a command")?
+    validate_network(cfg)?
+    for item in cfg.mounts {
+        let parts=item.split(":")
+        check(parts.len()==2 || (parts.len()==3 && parts[2]=="ro"),"use volume:/path[:ro]")?
+        let id=checked(parts[0])?
+        check(exists("$base/volumes/$id"),"create volume $id first")?
+    }
+    let src=image_path(base,cfg.image)?
+    let tmp=stage_dir(base)?
+    defer discard(tmp)
+    check(!exists(dir),"container already exists: $name")?
+    copy_tree("$src/rootfs","$tmp/rootfs")?
+    write("$tmp/config.json",std.json.encode(cfg))?
+    write("$tmp/id",new_id()?)?
+    write("$tmp/created","${Kernel.now(0)}")?
+    move_to(tmp,dir)?
+}
+
+priv fn status(dir: str) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } {
+    if running(dir)>0 {
+        if exists("$dir/paused") { return "paused" }
+        return "running"
+    }
+    if exists("$dir/exit") { return "exited" }
+    if exists("$dir/process") { return "dead" }
+    "created"
+}
+
+priv fn erase(dir: str) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let lock=lock_path("$dir/live.lock")?
+    defer close_fd(lock)
+    check(running(dir)==0,"stop the container before removing")?
+    check(exists("$dir/config.json"),"unknown container")?
+    remove(dir)?
+}
+
+priv fn options(base: str, args: Vec<str>, now: bool) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    let name="bd-${std.sys.Process.pid()}"
+    let cfg=blank("")
+    cfg.env=[]
+    let detach=false
+    let clean_up=false
+    let at=1u64
+    let user=false
+    let cwd=false
+    let entry=false
+    while at<args.len() && args[at].starts_with("-") {
+        let flag=args[at].clone()
+        at+=1
+        if flag=="--" { break }
+        if flag=="--rm" { clean_up=true;continue }
+        if flag=="--read-only" { cfg.readonly=true;continue }
+        if flag=="-d" || flag=="--detach" { detach=true;continue }
+        if flag=="-i" || flag=="--interactive" { continue }
+        let value=require_arg(args,at)?
+        at+=1
+        if flag=="--name" { name=value.clone() }
+        else if flag=="-p" || flag=="--publish" { cfg.ports.push(value.clone()) }
+        else if flag=="--network" { cfg.net=value.clone() }
+        else if flag=="--env" || flag=="-e" { set_env(mut cfg,value)? }
+        else if flag=="--volume" || flag=="-v" { cfg.mounts.push(value.clone()) }
+        else if flag=="--user" || flag=="-u" {
+            let id=number(value)?
+            check(id<4294967295,"invalid uid")?
+            cfg.uid=id.to_u32()
+            user=true
+        }
+        else if flag=="--workdir" || flag=="-w" { cfg.cwd=value.clone(); cwd=true }
+        else if flag=="--entrypoint" { if !value.is_empty() { cfg.entry.push(value.clone()) };entry=true }
+        else if flag=="--memory" || flag=="-m" { cfg.memory=memory(value)? }
+        else if flag=="--cpus" { cfg.cpu_quota=quota(value)? }
+        else if flag=="--pids-limit" { cfg.pids=number(value)?; check(cfg.pids>0,"invalid process limit")? }
+        else { fail problem("unsupported option $flag") }
+    }
+    check(!clean_up || (now && !detach),"--rm requires a foreground run")?
+    let tag=require_arg(args,at)?
+    if !exists(image_dir(base,tag)?) { pull(base,tag)? }
+    let source=image_path(base,tag)?
+    let defaults=load("$source/config.json")?
+    if !user { cfg.uid=defaults.uid }
+    if !cwd { cfg.cwd=defaults.cwd.clone() }
+    if !entry { cfg.entry=defaults.entry.clone() }
+    let env=cfg.env.clone()
+    cfg.env=defaults.env.clone()
+    for value in env { set_env(mut cfg,value)? }
+    cfg.image=tag.clone()
+    cfg.cmd=if at+1<args.len() || entry { rest(args,at+1) } else { defaults.cmd.clone() }
+    create(base,name,cfg)?
+    if !now { say(name);return 0 }
+    let code=start(base,name,detach)?
+    if detach { say(name) }
+    if clean_up { erase(container(base,name)?)? }
+    code
+}
+
+priv fn memory(value: str) -> u64 fails { Problem } {
+    let unit=if value.ends_with("m") { 1048576u64 } else if value.ends_with("g") { 1073741824u64 } else { 1u64 }
+    let n=if unit==1 { number(value)? } else { number(value[0..value.len()-1])? }
+    check(n<=1099511627776/unit && n*unit>=1048576,"use 1 MiB through 1 TiB")?
+    n*unit
+}
+
+priv fn volume(base: str,args: Vec<str>) needs { Kernel, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    let op=require_arg(args,1)?
+    let home="$base/volumes"
+    if op=="ls" {
+        for v in directories(home)? { say(v) }
+        return
+    }
+    let name=checked(require_arg(args,2)?)?
+    let path="$home/$name"
+    if op=="create" { fresh(path)? }
+    else if op=="inspect" { check(exists(path),"no such volume")?;say(path);return }
+    else if op=="rm" {
+        check(exists(path),"no such volume")?
+        for c in directories("$base/containers")? {
+            let cfg=load("$base/containers/$c/config.json")?
+            for item in cfg.mounts {
+                check(!item.starts_with("$name:"),"volume referenced by $c")?
+            }
+        }
+        remove(path)?
+    } else { fail problem("unknown volume command") }
+    say(name)
+}
+
+priv fn dispatch(args: Vec<str>) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Problem } {
+    if args.len()==0 || args[0]=="help" || args[0]=="--help" { help(); return 0 }
+    if args[0]=="version" || args[0]=="--version" { say("blooddocker 0.1.0"); return 0 }
+    let base=setup()?
+    let cmd=args[0]
+    if cmd=="compose" { compose(base,args)?;return 0 }
+    if cmd=="save" {
+        check(args.len()==4 && args[1]=="-o","save -o FILE IMAGE")?
+        save_image(base,args[3],args[2])?
+        return 0
+    }
+    if cmd=="load" {
+        check(args.len()==3 && args[1]=="-i","load -i FILE")?
+        load_archive(base,args[2])?
+        return 0
+    }
+    if cmd=="serve" { serve(base)?;return 0 }
+    if cmd=="run" || cmd=="create" { return options(base,args,cmd=="run")? }
+    if cmd=="build" {
+        check((args.len()==3 || args.len()==4) && args[1]=="-t","build -t TAG [CONTEXT]")?
+        build_image(base,require_arg(args,3) ?? ".",args[2])?
+        return 0
+    }
+    if cmd=="volume" { volume(base,args)?;return 0 }
+    if cmd=="info" {
+        say("Root: $base")
+        say("Images: ${directories("$base/images")?.len()}")
+        say("Containers: ${directories("$base/containers")?.len()}")
+        return 0
+    }
+    if cmd=="bootstrap" { bootstrap(base,require_arg(args,1) ?? "busybox")?;return 0 }
+    if cmd=="images" {
+        for key in directories("$base/images")? { say(load("$base/images/$key/config.json")?.image) }
+        return 0
+    }
+    if cmd=="ps" {
+        let all=args.len()==2 && (args[1]=="-a"||args[1]=="--all")
+        say("NAME\tIMAGE\tSTATE\tPID")
+        for n in directories("$base/containers")? {
+            let d=container(base,n)?
+            let pid=running(d)
+            if all || pid>0 {
+                let cfg=load("$d/config.json")?
+                say("$n\t${cfg.image}\t${status(d)}\t$pid")
+            }
+        }
+        return 0
+    }
+    let input_name=require_arg(args,1)?
+    let name=input_name.clone()
+    if cmd=="pull" { pull(base,name)?;return 0 }
+    if cmd=="import" { import_tree(base,name,require_arg(args,2)?,rest(args,3))?;return 0 }
+    if cmd=="tag" { snapshot(base,image_path(base,name)?,require_arg(args,2)?)?;return 0 }
+    if cmd=="rmi" { remove(image_path(base,name)?)?;say(name);return 0 }
+    name=resolve(base,name)?
+    check(!name.is_empty(),"no such container: $input_name")?
+    let dir=container(base,name)?
+    check(exists("$dir/config.json"),"no such container: $name")?
+    if cmd=="port" {
+        let config=load("$dir/config.json")?
+        for item in config.ports {
+            let fields=item.split(":")
+            say("${fields[1]}/tcp -> 127.0.0.1:${fields[0]}")
+        }
+        return 0
+    }
+    if cmd=="stats" {
+        let pid=running(dir)
+        check(pid>0,"container is not running")?
+        let cg="/sys/fs/cgroup/blooddocker-$pid"
+        say("$name pid=$pid")
+        for row in read("/proc/$pid/status")?.lines() {
+            if row.starts_with("VmRSS:") || row.starts_with("Threads:") { say(row) }
+        }
+        for metric in ["pids.current","memory.current","cpu.stat"] {
+            if exists("$cg/$metric") { say("$metric ${read("$cg/$metric")?.trim()}") }
+        }
+        return 0
+    }
+    if cmd=="inspect" {
+        let data=read("$dir/config.json")?
+        say("{\"name\":\"$name\",\"state\":\"${status(dir)}\",\"pid\":${running(dir)},\"config\":$data}")
+        return 0
+    }
+    if cmd=="logs" {
+        if exists("$dir/log") { let _=invoke(["/bin/cat","$dir/log"],true)? }
+        return 0
+    }
+    if cmd=="exec" { return enter(dir,rest(args,2))? }
+    if cmd=="commit" {
+        check(running(dir)==0,"stop before committing")?
+        snapshot(base,dir,require_arg(args,2)?)?
+        return 0
+    }
+    if cmd=="export" {
+        let file=require_arg(args,2)?
+        check(!exists(file) && !file.contains(":"),"use a new local path")?
+        let _=capture(["/usr/bin/tar","-cf",file.clone(),"-C","$dir/rootfs","."])?
+        return 0
+    }
+    if cmd=="wait" {
+        while !exists("$dir/exit") {
+            check(running(dir)>0,"not running")?
+            let _=Kernel.sleep(50000)
+        }
+        say(read("$dir/exit")?)
+        return 0
+    }
+    if cmd=="stop" || cmd=="restart" { terminate(dir,3)? }
+    if cmd=="start" || cmd=="restart" { let _=start(base,name,true)? }
+    else if cmd=="kill" { send(dir,9)? }
+    else if cmd=="pause" { send(dir,19)?;write("$dir/paused","1")? }
+    else if cmd=="unpause" { send(dir,18)?;std.sys.Fs.remove("$dir/paused") ?? () }
+    else if cmd=="rm" { erase(dir)? }
+    else if cmd!="stop" { fail problem("unknown command: $cmd") }
+    say(name)
+    0
+}
+
+priv fn quota(value: str) -> u64 fails { Problem } {
+    let parts=value.split(".")
+    check(parts.len()==1 || parts.len()==2,"expected a CPU count")?
+    let whole=number(parts[0])?
+    check(whole<=1024,"CPU limit too large")?
+    let micros=whole*100000
+    if parts.len()==2 {
+        let tail=parts[1]
+        check(tail.len()>0 && tail.len()<=3,"use up to three fractional digits")?
+        let scale=if tail.len()==1 { 10000u64 } else if tail.len()==2 { 1000u64 } else { 100u64 }
+        micros+=number(tail)?*scale
+    }
+    check(micros>=1000 && micros<=102400000,"expected 0.01 through 1024 CPUs")?
+    micros
+}

@@ -1,0 +1,59 @@
+namespace blooddocker
+
+// Portable single-layer Docker archive. Container mounts are never part of
+// the image tree. Preserve argv arrays and the working directory verbatim.
+priv fn save_image(base: str, tag: str, file: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    check(!exists(file) && !file.contains(":"),"save needs a fresh local path")?
+    let path=image_path(base,tag)?
+    let cfg=load("$path/config.json")?
+    let stage=stage_dir(base)?
+    defer discard(stage)
+    let _=capture(["/usr/bin/tar","--numeric-owner","-cf","$stage/layer.tar","-C","$path/rootfs","."])?
+    let sum=digest("$stage/layer.tar")?
+    let user=cfg.uid
+    let conf="{\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{\"Cmd\":${std.json.encode(cfg.cmd)},\"Entrypoint\":${std.json.encode(cfg.entry)},\"Env\":${std.json.encode(cfg.env)},\"WorkingDir\":${std.json.encode(cfg.cwd)},\"User\":\"$user\"},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"sha256:$sum\"]}}"
+    write("$stage/config.json",conf)?
+    let id=digest("$stage/config.json")?
+    move_to("$stage/config.json","$stage/$id.json")?
+    let ref=if tag.contains(":") { tag.clone() } else { "$tag:latest" }
+    write("$stage/manifest.json","[{\"Config\":\"$id.json\",\"RepoTags\":[\"$ref\"],\"Layers\":[\"layer.tar\"]}]")?
+    let _=capture(["/usr/bin/tar","-cf",file.clone(),"-C",stage.clone(),"manifest.json","$id.json","layer.tar"])?
+}
+
+priv fn extract(file: str, into: str) needs { Kernel, std.sys.Process, std.sys.ProcSys } fails { Problem } {
+    let _=capture(["/usr/bin/bsdtar","--no-same-owner","--no-acls","--no-xattrs","-xf",file.clone(),"-C",into.clone()])?
+}
+
+priv fn load_archive(base: str, file: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    let stage=stage_dir(base)?
+    defer discard(stage)
+    let archive="$stage/archive"
+    fresh(archive)?
+    extract(file,archive)?
+    let doc=json(read("$archive/manifest.json")?)?
+    check(doc.is_array()&&doc.len()==1,"expected one saved image")?
+    let manifest=doc.at(0) ?? .Null
+    let layers=strings(field(manifest,"Layers"))?
+    let tags=strings(field(manifest,"RepoTags"))?
+    check(tags.len()==1 && layers.len()==1 && layers[0]=="layer.tar","load expects a flattened blooddocker save archive")?
+    let config=checked(string(manifest,"Config"))?
+    check(config=="${digest("$archive/$config")?}.json","image config digest mismatch")?
+    let content=json(read("$archive/$config")?)?
+    let hashes=strings(field(field(content,"rootfs"),"diff_ids"))?
+    check(hashes.len()==1 && sha(hashes[0])?==digest("$archive/layer.tar")?,"invalid archive layer digest")?
+    let _=image_dir(base,tags[0])?
+    let data=field(content,"config")
+    let cfg=blank(tags[0])
+    cfg.cmd=strings(field(data,"Cmd"))?
+    cfg.entry=strings(field(data,"Entrypoint"))?
+    cfg.cwd=string(data,"WorkingDir")
+    for item in strings(field(data,"Env"))? { set_env(mut cfg,item)? }
+    let uid=number(string(data,"User"))?
+    check(uid<4294967295,"bad uid")?
+    cfg.uid=uid.to_u32()
+    let out="$stage/result"
+    fresh(out)?
+    fresh("$out/rootfs")?
+    extract("$archive/layer.tar","$out/rootfs")?
+    publish(base,tags[0],out,cfg)?
+}

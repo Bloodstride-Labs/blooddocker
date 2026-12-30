@@ -1,0 +1,12 @@
+name: demo
+services:
+  web:
+    image: landing
+    ports: ["18080:8080"]
+    read_only: true
+  counter:
+    image: busybox
+    volumes: ["counter-data:/data"]
+    command: ["sh", "-c", "date -u >> /data/starts; exec sleep 3600"]
+volumes:
+  counter-data: {}

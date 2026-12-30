@@ -1,0 +1,101 @@
+namespace blooddocker
+
+priv fn keys_of(doc: std.json.Value) -> Vec<str> fails { Problem } {
+    let out=Vec.new<str>()
+    match doc {
+        .Object { keys, .. } => { for i in 0..doc.len() { out.push(keys[i].clone()) } },
+        _ => fail problem("expected a mapping")
+    }
+    out
+}
+
+priv fn allowed_fields(doc: std.json.Value, keys: Vec<str>) fails { Problem } {
+    for key in keys_of(doc)? { check(keys.contains(key),"unsupported compose setting: $key")? }
+}
+
+priv fn service_config(base: str, service: std.json.Value) -> Config needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    allowed_fields(service,["image","command","entrypoint","environment","volumes","ports","working_dir","read_only","network_mode","user","pids_limit","mem_limit"])?
+    let ref=string(service,"image")
+    let path=image_dir(base,ref)?
+    if !exists(path) { pull(base,ref)? }
+    let cfg=load("$path/config.json")?
+    let cmd=field(service,"command")
+    if cmd.is_array() { cfg.cmd=strings(cmd)? }
+    else if !cmd.is_null() { cfg.cmd=command_line(string(service,"command"))? }
+    let entry=field(service,"entrypoint")
+    if !entry.is_null() { cfg.entry=strings(entry)? }
+    let env=field(service,"environment")
+    if env.is_object() {
+        for k in keys_of(env)? {
+            let v=field(env,k)
+            check(v.is_str(),"quote environment values")?
+            set_env(mut cfg,"$k=${string(env,k)}")?
+        }
+    } else {
+        for pair in strings(env)? { set_env(mut cfg,pair)? }
+    }
+    cfg.mounts=strings(field(service,"volumes"))?
+    cfg.ports=strings(field(service,"ports"))?
+    let cwd=string(service,"working_dir")
+    if !cwd.is_empty() { cfg.cwd=cwd.clone() }
+    let mode=string(service,"network_mode")
+    if mode!="" { cfg.net=mode.clone() }
+    cfg.readonly=field(service,"read_only").as_bool() ?? false
+    cfg.pids=field(service,"pids_limit").as_u64() ?? 0
+    if !field(service,"mem_limit").is_null() { cfg.memory=memory(string(service,"mem_limit"))? }
+    if !field(service,"user").is_null() {
+        let u=number(string(service,"user"))?
+        check(u<4294967295,"invalid UID")?
+        cfg.uid=u.to_u32()
+    }
+    cfg
+}
+
+priv fn compose(base: str, argv: Vec<str>) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    let flag=require_arg(argv,1)?
+    let file=if flag=="-f" { require_arg(argv,2)? } else { "compose.yaml" }
+    let action=if flag=="-f" { require_arg(argv,3)? } else { flag.clone() }
+    check(action=="up" || action=="down" || action=="ps" || action=="config","expected up, down, ps or config")?
+    let actual=capture(["/usr/bin/realpath","-e","--",file.clone()])?
+    let text=if file.ends_with(".json") { read(actual)? } else { capture(["/usr/bin/yq","-c",".",actual])? }
+    let doc=json(text)?
+    allowed_fields(doc,["name","services","volumes"])?
+    let project=checked(string(doc,"name"))?
+    let services=field(doc,"services")
+    let names=keys_of(services)?
+    check(names.len()>0 && names.len()<=64,"expected 1 to 64 services")?
+    let lock=lock_path("$base/compose-$project.lock")?
+    defer close_fd(lock)
+    let volumes=field(doc,"volumes")
+    if action=="up" && !volumes.is_null() {
+        for key in keys_of(volumes)? {
+            let v=checked(key)?
+            let spec=field(volumes,key)
+            check(spec.is_null() || (spec.is_object() && spec.len()==0),"only plain named volumes are supported")?
+            if !exists("$base/volumes/$v") { fresh("$base/volumes/$v")? }
+        }
+    }
+    for service in names {
+        let _=checked(service)?
+        let name="$project-$service"
+        let dir=container(base,name)?
+        let spec=field(services,service)
+        check(name.len()<=63,"service name too long")?
+        if action=="config" { say("$name\t${string(spec,"image")}");continue }
+        if exists(dir) {
+            check((read("$dir/project") ?? "")==project,"unrelated container named $name")?
+        } else if action=="up" {
+            let cfg=service_config(base,spec)?
+            create(base,name,cfg)?
+            write("$dir/project",project)?
+        } else { continue }
+        if action=="up" {
+            if running(dir)==0 { let _=start(base,name,true)? }
+            say("$name\t${status(dir)}")
+        } else if action=="down" {
+            terminate(dir,2)?
+            erase(dir)?
+            say(name)
+        } else { say("$name\t${status(dir)}") }
+    }
+}

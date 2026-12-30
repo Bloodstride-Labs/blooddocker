@@ -1,0 +1,210 @@
+namespace blooddocker
+
+priv fn json(text: str) -> std.json.Value fails { Problem } {
+    try { std.json.Value.parse(text)? } catch { _ => fail problem("invalid JSON") }
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn string(v: std.json.Value, key: str) -> str {
+    field(v,key).as_str() ?? ""
+}
+
+priv fn strings(v: std.json.Value) -> Vec<str> fails { Problem } {
+    let out=Vec.new<str>()
+    if v.is_null() { return out }
+    check(v.is_array(),"expected an array")?
+    for i in 0..v.len() {
+        let x=v.at(i) ?? .Null
+        check(x.is_str(),"expected a string argument")?
+        out.push(x.as_str() ?? "")
+    }
+    out
+}
+
+priv fn set_env(mut cfg: Config, pair: str) fails { Problem } {
+    let key=pair.split("=")
+    check(key.len()>=2 && valid(key[0]),"expected KEY=value")?
+    let prefix="${key[0]}="
+    for i in 0..cfg.env.len() {
+        if cfg.env[i].starts_with(prefix) { cfg.env[i]=pair.clone(); return }
+    }
+    cfg.env.push(pair.clone())
+}
+
+priv fn image_path(base: str, name: str) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let dst=image_dir(base,name)?
+    check(exists("$dst/config.json") && exists("$dst/rootfs"),"no local image $name")?
+    dst
+}
+
+priv fn publish(base: str, tag: str, stage: str, cfg: Config) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    let dst=image_dir(base,tag)?
+    check(!exists(dst),"image already exists: $tag")?
+    let meta=cfg.clone()
+    meta.image=tag.clone()
+    meta.mounts=[]
+    meta.ports=[]
+    meta.net="none"
+    meta.readonly=false
+    meta.pids=0
+    meta.cpu_quota=0
+    meta.memory=0
+    write("$stage/config.json",std.json.encode(meta))?
+    let usage=capture(["/usr/bin/du","-sb","--","$stage/rootfs"])?
+    let size=number(usage.split("\t")[0])?
+    write("$stage/size","$size")?
+    write("$stage/id",new_id()?)?
+    write("$stage/created","${Kernel.now(0)}")?
+    move_to(stage,dst)?
+    say(tag)
+}
+
+priv fn stage_dir(base: str) -> str needs { Kernel, std.sys.Process, std.sys.ProcSys } fails { Problem } {
+    capture(["/usr/bin/mktemp","-d","$base/tmp/stage.XXXXXXXXXX"])?
+}
+
+priv fn bootstrap(base: str, tag: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    let stage=stage_dir(base)?
+    defer discard(stage)
+    let bin="$stage/rootfs/bin"
+    mkdir(bin)?
+    let _=capture(["/usr/bin/cp","-p","/usr/bin/busybox","$bin/busybox"])?
+    let list=capture(["/usr/bin/busybox","--list"])?
+    for item in list.lines() {
+        if valid(item) && item!="busybox" {
+            try { std.sys.Fs.symlink("busybox","$bin/$item")? } catch { _ => fail problem("cannot install $item") }
+        }
+    }
+    let _=capture(["/usr/bin/chmod","755","$stage/rootfs",bin.clone()])?
+    let cfg=blank(tag)
+    cfg.cmd=["/bin/sh"]
+    publish(base,tag,stage,cfg)?
+}
+
+priv fn import_tree(base: str, src: str, tag: str, cmd: Vec<str>) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    let stage=stage_dir(base)?
+    defer discard(stage)
+    let path=capture(["/usr/bin/realpath","-e","--",src.clone()])?
+    check(path!="/" && !base.starts_with("$path/") && path!=base,"refusing to import a parent of the store")?
+    copy_tree(path,"$stage/rootfs")?
+    let cfg=blank(tag)
+    cfg.cmd=if cmd.is_empty() { ["/bin/sh"] } else { cmd.clone() }
+    publish(base,tag,stage,cfg)?
+}
+
+priv fn snapshot(base: str, path: str, tag: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    let cfg=load("$path/config.json")?
+    let stage=stage_dir(base)?
+    defer discard(stage)
+    copy_tree("$path/rootfs","$stage/rootfs")?
+    publish(base,tag,stage,cfg)?
+}
+
+priv fn digest(path: str) -> str needs { Kernel, std.sys.Process, std.sys.ProcSys } fails { Problem } {
+    let output=capture(["/usr/bin/sha256sum","--",path.clone()])?
+    check(output.len()>=64,"missing digest")?
+    output[0..64].clone()
+}
+
+priv fn sha(ref: str) -> str fails { Problem } {
+    check(ref.len()==71 && ref.starts_with("sha256:"),"expected SHA-256 descriptor")?
+    for i in 7..71u64 {
+        let c=ref.byte(i)
+        check((c>=48 && c<=57)||(c>=97 && c<=102),"invalid digest")?
+    }
+    ref[7..71].clone()
+}
+
+priv fn download(url: str, outfile: str, config: str) needs { Kernel, std.sys.Process, std.sys.ProcSys } fails { Problem } {
+    let args: Vec<str>=["/usr/bin/curl","-q","--fail","--silent","--show-error","--location","--proto","=https","--proto-redir","=https","--max-time","300","--max-filesize","1073741824","--retry","2","--output",outfile.clone()]
+    if !config.is_empty() { args.push("--config");args.push(config.clone()) }
+    args.push(url.clone())
+    let _=capture(args)?
+}
+
+priv fn fetch_blob(endpoint: str, folder: str, desc: std.json.Value, auth: str) -> str needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let sum=sha(string(desc,"digest"))?
+    let path="$folder/$sum"
+    if !exists(path) { download("$endpoint/blobs/sha256:$sum",path,auth)? }
+    check(digest(path)?==sum,"layer digest mismatch")?
+    let info=try { std.sys.Fs.stat(path)? } catch { _ => fail problem("missing blob") }
+    check(info.len==(field(desc,"size").as_u64() ?? 0),"blob length mismatch")?
+    path
+}
+
+// Docker Hub's public, anonymous Linux amd64 registry interface.
+priv fn pull(base: str, tag: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    let dest=image_dir(base,tag)?
+    check(!exists(dest),"image already present: $tag")?
+    let split=tag.split(":")
+    check(split.len()<=2,"use a Docker Hub repository and tag")?
+    let repo=if split[0].contains("/") { split[0].clone() } else { "library/${split[0]}" }
+    for item in repo.split("/") { let _=checked(item)? }
+    let version=if split.len()==1 { "latest" } else { checked(split[1])? }
+    let stage=stage_dir(base)?
+    defer discard(stage)
+    let auth="$stage/auth"
+    let endpoint="https://registry-1.docker.io/v2/$repo"
+    download("https://auth.docker.io/token?service=registry.docker.io&scope=repository:$repo:pull","$stage/token","")?
+    let token=string(json(read("$stage/token")?)?,"token")
+    check(token.len()>0 && clean(token) && !token.contains("\"") && !token.contains("\\"),"invalid registry token")?
+    write(auth,"header = \"Authorization: Bearer $token\"\nheader = \"Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json\"\n")?
+    download("$endpoint/manifests/$version","$stage/manifest",auth)?
+    let doc=json(read("$stage/manifest")?)?
+    let index=field(doc,"manifests")
+    if index.is_array() {
+        let chosen=""
+        for i in 0..index.len() {
+            let item=index.at(i) ?? .Null
+            let platform=field(item,"platform")
+            if string(platform,"os")=="linux" && string(platform,"architecture")=="amd64" {
+                chosen=sha(string(item,"digest"))?
+                break
+            }
+        }
+        check(!chosen.is_empty(),"no linux/amd64 manifest")?
+        download("$endpoint/manifests/sha256:$chosen","$stage/manifest",auth)?
+        check(digest("$stage/manifest")?==chosen,"manifest digest mismatch")?
+        doc=json(read("$stage/manifest")?)?
+    }
+    let oci="$stage/oci"
+    let folder="$oci/blobs/sha256"
+    mkdir(folder)?
+    let config=fetch_blob(endpoint,folder,field(doc,"config"),auth)?
+    let meta=json(read(config)?)?
+    check(string(meta,"os")=="linux" && string(meta,"architecture")=="amd64","expected a Linux amd64 image")?
+    let layers=field(doc,"layers")
+    check(layers.is_array() && layers.len()<=128,"invalid layer count")?
+    for i in 0..layers.len() {
+        let _=fetch_blob(endpoint,folder,layers.at(i) ?? .Null,auth)?
+    }
+    // Translate schema 2 media types, then point the local OCI index at
+    // the digest of the translated document. Layer bytes remain unchanged.
+    let text=doc.encode().replace("application/vnd.docker.distribution.manifest.v2+json","application/vnd.oci.image.manifest.v1+json").replace("application/vnd.docker.container.image.v1+json","application/vnd.oci.image.config.v1+json").replace("application/vnd.docker.image.rootfs.diff.tar.gzip","application/vnd.oci.image.layer.v1.tar+gzip")
+    write("$stage/oci-manifest",text)?
+    let key=digest("$stage/oci-manifest")?
+    move_to("$stage/oci-manifest","$folder/$key")?
+    write("$oci/oci-layout","{\"imageLayoutVersion\":\"1.0.0\"}")?
+    write("$oci/index.json","{\"schemaVersion\":2,\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"size\":${text.len()},\"digest\":\"sha256:$key\",\"annotations\":{\"org.opencontainers.image.ref.name\":\"latest\"}}]}")?
+    let _=capture(["/usr/bin/umoci","unpack","--rootless","--image","$oci:latest","$stage/bundle"])?
+    let defaults=field(meta,"config")
+    let cfg=blank(tag)
+    cfg.cmd=strings(field(defaults,"Cmd"))?
+    cfg.entry=strings(field(defaults,"Entrypoint"))?
+    for value in strings(field(defaults,"Env"))? { set_env(mut cfg,value)? }
+    let cwd=string(defaults,"WorkingDir")
+    if !cwd.is_empty() { cfg.cwd=cwd.clone() }
+    let user=string(defaults,"User")
+    if !user.is_empty() && user!="root" {
+        let u=number(user)?
+        check(u<4294967295,"unsupported image user")?
+        cfg.uid=u.to_u32()
+    }
+    let target="$stage/image"
+    fresh(target)?
+    move_to("$stage/bundle/rootfs","$target/rootfs")?
+    publish(base,tag,target,cfg)?
+}

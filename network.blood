@@ -1,0 +1,124 @@
+namespace blooddocker
+
+priv fn port_number(s: str) -> u32 fails { Problem } {
+    let n=number(s)?
+    check(n>0 && n<=65535,"port outside 1..65535")?
+    n.to_u32()
+}
+
+priv fn loopback(port: u32) -> Vec<u8> {
+    let addr=Vec.filled<u8>(16,0)
+    addr[0]=2
+    addr[2]=(port>>8).to_u8()
+    addr[3]=(port&255).to_u8()
+    addr[4]=127
+    addr[7]=1
+    addr
+}
+
+priv fn output(fd: i32, bytes: [u8]) -> bool needs { Kernel } {
+    let pos=0u64
+    while pos<bytes.len {
+        let n=Kernel.write_fd(fd,bytes[pos..bytes.len],bytes.len-pos)
+        if n<=0 { return false }
+        pos+=n.to_u64()
+    }
+    true
+}
+
+priv fn relay(src: i32, dst: i32) needs { Kernel } {
+    let buf=Vec.filled<u8>(32768,0)
+    loop {
+        let n=Kernel.read_fd(src,mut buf,32768)
+        if n<=0 || !output(dst,buf[0..n.to_u64()]) { break }
+    }
+    let _=Kernel.shutdown(dst,1)
+}
+
+// Accept on a socket opened before unshare. Connections to the target
+// are created in the new network namespace. Nothing binds a public IP.
+priv fn forward(listener: i32, target: u32) needs { Kernel } {
+    if Kernel.prctl(1,9,0,0,0)!=0 { Kernel.halt(125) }
+    let _=Kernel.ignore(17,1)
+    loop {
+        let client=Kernel.accept(listener,0,0,0x80000)
+        if client<0 { break }
+        let pair=Kernel.fork()
+        if pair==0 {
+            let _=Kernel.prctl(1,9,0,0,0)
+            close_fd(listener)
+            let backend=Kernel.socket(2,0x80001,0)
+            if backend<0 || Kernel.connect(backend,loopback(target),16)!=0 { Kernel.halt(1) }
+            let _=Kernel.ignore(17,0)
+            let side=Kernel.fork()
+            if side==0 {
+                let _=Kernel.prctl(1,9,0,0,0)
+                relay(client,backend)
+                Kernel.halt(0)
+            }
+            if side>0 {
+                relay(backend,client)
+                let _=Kernel.shutdown(client,0)
+                let _=wait_for(side)
+            }
+            Kernel.halt(0)
+        }
+        close_fd(client)
+    }
+    Kernel.halt(0)
+}
+
+priv fn validate_network(cfg: Config) fails { Problem } {
+    if cfg.net.starts_with("container:") {
+        let _=checked(cfg.net[10..cfg.net.len()].clone())?
+    } else { check(cfg.net=="none" || cfg.net=="host","unknown network mode")? }
+    check(cfg.net=="none" || cfg.ports.is_empty(),"only private network namespaces can publish ports")?
+    for spec in cfg.ports {
+        let pieces=spec.split(":")
+        check(pieces.len()==2,"use HOST_PORT:CONTAINER_PORT")?
+        let _=port_number(pieces[0])?
+        let _=port_number(pieces[1])?
+    }
+}
+
+priv fn setup_network(base: str, cfg: Config) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    if cfg.net.starts_with("container:") {
+        let name=resolve(base,cfg.net[10..cfg.net.len()].clone())?
+        let dir=container(base,name)?
+        let pid=running(dir)
+        check(pid>1,"network owner not running")?
+        let fd=Kernel.open(z("/proc/$pid/ns/net"),0x80000,0)
+        check(fd>=0,"cannot open network namespace")?
+        defer close_fd(fd)
+        check(running(dir)==pid && Kernel.enter(fd,0)==0,"network join failed")?
+        return
+    }
+    if cfg.net=="host" {
+        check(cfg.ports.is_empty(),"cannot publish ports on the host network")?
+        return
+    }
+    let fds=Vec.new<i32>()
+    let targets=Vec.new<u32>()
+    for spec in cfg.ports {
+        let p=spec.split(":")
+        check(p.len()==2,"use HOST_PORT:CONTAINER_PORT")?
+        let host=port_number(p[0])?
+        targets.push(port_number(p[1])?)
+        let fd=Kernel.socket(2,0x80001,0)
+        check(fd>=0 && Kernel.set_option(fd,1,2,[1],4)==0,"cannot configure listening socket")?
+        check(fd>=0 && Kernel.bind(fd,loopback(host),16)==0 && Kernel.listen(fd,128)==0,"port unavailable: $host")?
+        fds.push(fd)
+    }
+    check(Kernel.unshare(0x40000000)==0,"cannot isolate network")?
+    let _=capture(["/usr/sbin/ip","link","set","lo","up"])?
+    for i in 0..fds.len() {
+        let child=Kernel.fork()
+        check(child>=0,"cannot start port proxy")?
+        if child==0 {
+            for j in 0..fds.len() { if i!=j { close_fd(fds[j]) } }
+            if Kernel.redirect(fds[i],3)!=3 || Kernel.close_range(4,4294967295,0)!=0 { Kernel.halt(125) }
+            forward(3,targets[i])
+        }
+        close_fd(fds[i])
+    }
+}
