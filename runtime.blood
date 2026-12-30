@@ -85,8 +85,35 @@ priv fn send(dir: str, signal: i32) needs { Kernel, std.sys.Fs, std.sys.ProcSys 
 }
 
 priv fn kill_request(dir: str) needs { Kernel,std.sys.Fs,std.sys.ProcSys } fails { Problem } {
-    if exists("$dir/restart-policy") { stop_managed(dir,0)? }
-    else { send(dir,9)? }
+    if exists("$dir/restart-policy") { stop_managed(dir,0)?;return }
+    // Pin the original process and its supervisor lock before signalling.
+    // A successful signal alone does not mean the workload has exited.
+    let id=resource_id(dir)?
+    let lock=Kernel.open(z("$dir/live.lock"),0xa0002,0)
+    check(lock>=0,"cannot open live lock")?
+    defer close_fd(lock)
+    let pid=running(dir)
+    check(pid>1,"container is not running")?
+    let stamp=read("$dir/process")?
+    let proc=Kernel.pidfd(pid,0)
+    check(proc>=0,"failed to open pidfd")?
+    defer close_fd(proc)
+    check(resource_id(dir)?==id && running(dir)==pid && identity(pid)==stamp && Kernel.send_signal(proc,9,0,0)==0,"cannot kill original process")?
+    let watch: Vec<i32>=[proc,1]
+    check(Kernel.poll(mut watch,1,6000)>0 && ((watch[1]>>16)&17)!=0,"timed out waiting for killed process")?
+    // A foreground --rm owner may remove the old name first. Never
+    // signal a replacement or wait indefinitely for a different launch.
+    for i in 0..640u64 {
+        if Kernel.lock(lock,6)==0 { return }
+        if (resource_id(dir) ?? "")!=id { return }
+        // A pidfd may be readable while /proc still reports the original
+        // PID. A replacement is identified by a new published stamp.
+        if (std.sys.Fs.read_text("$dir/process") ?? stamp)!=stamp {
+            fail problem("container started again while killing")
+        }
+        let _=Kernel.sleep(if i<40 { 100 } else { 10000 })
+    }
+    fail problem("killed process exited but supervisor is still cleaning up")
 }
 
 priv fn terminate(dir: str, seconds: u64) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {

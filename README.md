@@ -10,7 +10,7 @@
   <a href="https://github.com/Bloodstride-Labs/blooddocker/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-b2142a" alt="MIT"></a>
 </p>
 
-**Experimental 0.5.4 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
+**Experimental 0.5.5 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
 
 [Rootless](#rootless-mode) · [Desktop](#desktop) · [Timings](benchmarks/README.md) · [Build](#build) · [Try it offline](#try-it-offline) · [Run a web service](#run-a-web-service) · [Use the Docker CLI](#use-the-docker-cli) · [Compatibility](#compatibility) · [Contribute](CONTRIBUTING.md)
 
@@ -22,7 +22,7 @@ Download `blooddocker-linux-amd64` from a successful [main branch build](https:/
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./blooddocker_0.5.4_amd64.deb
+sudo apt install ./blooddocker_0.5.5_amd64.deb
 blooddocker version
 sudo blooddocker bootstrap
 sudo blooddocker run --rm busybox echo hello
@@ -101,6 +101,8 @@ Version 0.5.3 limits stalled API sends and receives to five seconds per socket o
 
 Container metadata and the API auto-remove marker are staged before publishing the container directory. If writing an exclusive ID record fails, the engine removes the partial file. [Storage checks](tests/exhaustion.sh) use private, bounded tmpfs mounts and verify image contents, named volume data, cleanup and successful retry. [Disconnect checks](tests/disconnect.py) cover abandoned observers and a stalled log reader followed by a complete 4 MiB replay. These tests cover reported write failures, not a guarantee of power-loss durability for every metadata operation.
 
+In 0.5.5 an unmanaged kill waits for the original pidfd and supervisor lock before returning. This lets a caller inspect or remove a retained container immediately after success. If cleanup exceeds the bounded wait, inspect the container before retrying. A failed wait does not undo a signal.
+
 ## Restart policies
 
 Apply policies to retained containers. For example, after bootstrapping BusyBox, try a command that exits with an error. Use one consistent engine store.
@@ -157,7 +159,7 @@ The exec difference was small and the older Blooddocker release had a lower exec
 Install the optional GTK 3 package alongside the CLI in a disposable Ubuntu graphical VM or Ubuntu WSL2 with WSLg. Start the desktop as your ordinary login. A terminal asks sudo for a short-lived authorization to run engine commands. The GUI uses the default local store. The package does not create a VM, start a background service or change Docker contexts.
 
 ~~~sh
-sudo apt install ./blooddocker_0.5.4_amd64.deb ./blooddocker-desktop_0.5.4_amd64.deb
+sudo apt install ./blooddocker_0.5.5_amd64.deb ./blooddocker-desktop_0.5.5_amd64.deb
 blooddocker-desktop
 ~~~
 

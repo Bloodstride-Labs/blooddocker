@@ -203,7 +203,7 @@ for path in ["/_ping", "/version", "/containers/json?all=1", "/images/json"]:
     assert conn.sock is original
 conn.close()
 PY
-client version --format '{{.Server.Version}}' | grep -q '0.5.4'
+client version --format '{{.Server.Version}}' | grep -q '0.5.5'
 client image ls --format '{{.Repository}}' | grep -q busybox
 test "$(client run --rm docker.io/library/busybox:latest echo normalized)" = normalized
 client create --name batch busybox echo batch-result
@@ -241,3 +241,13 @@ test "$(curl -fsS --retry 3 --retry-connrefused --max-time 4 "http://127.0.0.1:$
 test "$("$bd" run --rm --network container:web busybox wget -qO- http://127.0.0.1:8080/)" = connected
 client rm -f web
 echo 'Unix socket, Docker client and TCP forwarding passed'
+for tool in "$bd" client; do
+  for i in {1..4}; do
+    "$tool" run -d --name stop-now busybox sleep 120 >/dev/null
+    "$tool" kill stop-now >/dev/null
+    "$bd" inspect stop-now | jq -e '.pid == 0 and .state == "exited"' >/dev/null
+    test "$(cat "$BLOODDOCKER_ROOT/containers/stop-now/exit")" = 137
+    "$tool" rm stop-now >/dev/null
+  done
+done
+echo 'Native and Docker immediate inspect and removal after kill passed'
