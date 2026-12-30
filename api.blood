@@ -299,7 +299,7 @@ priv fn handle(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, st
         return
     }
     if get && path=="/version" {
-        reply(fd,"{\"Version\":\"0.5.0\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.44\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"Platform\":{\"Name\":\"Blooddocker\"}}")
+        reply(fd,"{\"Version\":\"0.5.1\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.44\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"Platform\":{\"Name\":\"Blooddocker\"}}")
         return
     }
     if get && path=="/info" {
@@ -308,7 +308,7 @@ priv fn handle(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, st
         for n in names { if running("$base/containers/$n")>0 { mut_count+=1 } }
         let total=names.len()
         let images=directories("$base/images")?.len()
-        reply(fd,"{\"Name\":\"blooddocker\",\"ServerVersion\":\"0.5.0\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"Containers\":$total,\"ContainersRunning\":$mut_count,\"Images\":$images,\"Driver\":\"copy\",\"DockerRootDir\":${std.json.encode(base)}}")
+        reply(fd,"{\"Name\":\"blooddocker\",\"ServerVersion\":\"0.5.1\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"Containers\":$total,\"ContainersRunning\":$mut_count,\"Images\":$images,\"Driver\":\"copy\",\"DockerRootDir\":${std.json.encode(base)}}")
         return
     }
     if get && (path=="/containers/json" || path=="/images/json") {

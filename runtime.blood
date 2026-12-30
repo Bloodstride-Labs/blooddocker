@@ -30,7 +30,11 @@ priv fn identity(pid: i32) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } 
     if parts.len()<2 { return "" }
     let fields=parts[parts.len()-1].split(" ")
     if fields.len()<20 || fields[0]=="Z" { return "" }
-    "$pid ${fields[19]}"
+    // PID and start ticks can recur after a host reboot. Bind the
+    // record, including pending exec and health jobs, to this boot.
+    let boot=std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") ?? ""
+    if boot.trim().len()!=36 { return "" }
+    "$pid ${fields[19]}:${boot.trim()}"
 }
 
 priv fn running(dir: str) -> i32 needs { Kernel, std.sys.Fs, std.sys.ProcSys } {
@@ -276,6 +280,14 @@ priv fn launch_workspace(base: str, dir: str, name: str, cfg: Config, filter: u6
         }
     }
     let stamp=identity(child)
+    if stamp.is_empty() {
+        close_fd(gate[1])
+        close_fd(handshake[0])
+        close_fd(handshake[1])
+        let _=wait_for(child)
+        if !group.is_empty() { remove_group(group) }
+        fail problem("cannot identify process on this boot")
+    }
     let _=Kernel.write_fd(gate[1],b"1",1)
     close_fd(gate[1])
     // Do not expose a PID to exec until its chroot and execve have run.

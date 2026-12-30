@@ -10,7 +10,7 @@
   <a href="https://github.com/Bloodstride-Labs/blooddocker/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-b2142a" alt="MIT"></a>
 </p>
 
-**Experimental 0.5.0 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
+**Experimental 0.5.1 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
 
 [Rootless](#rootless-mode) · [Desktop](#desktop) · [Timings](benchmarks/README.md) · [Build](#build) · [Try it offline](#try-it-offline) · [Run a web service](#run-a-web-service) · [Use the Docker CLI](#use-the-docker-cli) · [Compatibility](#compatibility) · [Contribute](CONTRIBUTING.md)
 
@@ -22,7 +22,7 @@ Download `blooddocker-linux-amd64` from a successful [main branch build](https:/
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./blooddocker_0.5.0_amd64.deb
+sudo apt install ./blooddocker_0.5.1_amd64.deb
 blooddocker version
 sudo blooddocker bootstrap
 sudo blooddocker run --rm busybox echo hello
@@ -76,6 +76,22 @@ blooddocker rm web
 The status starts at `starting`. Two consecutive failures in this example make it `unhealthy`. One successful check resets the streak and marks the service `healthy`. A failing check leaves the application running. Restart policies respond to process exit. Checks pause with the service and each new attempt starts with a fresh status. Native inspect reports `health`, `checks` and `failing_streak`. For a running container the Docker API exposes `State.Health.Status`, `State.Health.FailingStreak` and the effective `Config.Healthcheck`. Probe output is discarded.
 
 Use whole seconds from 1 to 30 and 1 to 30 retries. Defaults are a one-second interval after each check, a three-second timeout and three retries. Supply CMD or CMD-SHELL in Compose or the Docker API. No start period, auto-removal, Dockerfile inheritance or probe history is supported. Treat probes as trusted commands and avoid side effects. Recreate existing Compose services with down and up after changing a check. [Service tests](tests/health.sh) cover HTTP faults, timeouts, supervisor restarts and recovery.
+
+## Recovery after a host reboot
+
+As of 0.5.1, workload and supervisor identities include the Linux boot ID, PID and process start tick. The engine refuses to launch a workload without a complete identity. Stop all containers and the old API with the previous binary before changing versions. Keep an offline backup of the store. Do not run different versions against the same live store. Old process records lack the boot ID and are treated as stale. Image and named volume data keep their formats.
+
+After a reboot start the API using the same user, mapping and store. The engine checks restart policies on API startup. It does not install a boot service. Verify the state and health of recovered services before returning traffic.
+
+The [reboot test](tests/reboot.py) starts four rootless containers, flushes a known volume fixture, cuts power to a disposable QEMU guest and boots the same virtual ext4 disk again. It checks the boot change, restart count via the application data, stopped workloads and health. This is a process recovery test with a flushed fixture. It does not establish durability of unflushed application data.
+
+On a disposable Ubuntu 24.04 x86-64 VM use the rootless test dependencies, e2fsprogs and a guest kernel with built-in virtio PCI, virtio block and ext4.
+
+~~~sh
+bash tests/rootless-vm.sh out/blooddocker /path/to/vmlinuz --reboot
+~~~
+
+To exercise an offline upgrade, rollback and re-upgrade with a fresh throwaway service, run `bash tests/offline-upgrade.sh /path/to/blooddocker-0.5.0 out/blooddocker`. Each step stops the service using the same binary that launched it. The test keeps one volume across all four starts.
 
 ## Restart policies
 
@@ -133,7 +149,7 @@ The exec difference was small and the older Blooddocker release had a lower exec
 Install the optional GTK 3 package alongside the CLI in a disposable Ubuntu graphical VM or Ubuntu WSL2 with WSLg. Start the desktop as your ordinary login. A terminal asks sudo for a short-lived authorization to run engine commands. The GUI uses the default local store. The package does not create a VM, start a background service or change Docker contexts.
 
 ~~~sh
-sudo apt install ./blooddocker_0.5.0_amd64.deb ./blooddocker-desktop_0.5.0_amd64.deb
+sudo apt install ./blooddocker_0.5.1_amd64.deb ./blooddocker-desktop_0.5.1_amd64.deb
 blooddocker-desktop
 ~~~
 

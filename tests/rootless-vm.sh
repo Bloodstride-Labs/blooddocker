@@ -1,7 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 # Ephemeral initramfs. No network, shared filesystems or host disks.
-test "$#" = 2 || { echo "Usage: bash tests/rootless-vm.sh ENGINE VMLINUZ" >&2; exit 2; }
+if [[ $# -lt 2 || $# -gt 3 || ( $# == 3 && $3 != --reboot ) ]]; then
+  echo "Usage: bash tests/rootless-vm.sh ENGINE VMLINUZ [--reboot]" >&2
+  exit 2
+fi
 here=$(cd "$(dirname "$0")" && pwd)
 dir=$(mktemp -d /tmp/bd-guest.XXXXXXXX)
 cleanup() { [[ $dir == /tmp/bd-guest.???????? ]] && rm -rf -- "$dir"; }
@@ -28,9 +31,18 @@ cp "$dir/etc/subuid" "$dir/etc/subgid"
 printf 'passwd: files\ngroup: files\nsubid: files\n' > "$dir/etc/nsswitch.conf"
 chmod 755 "$dir"
 install -m 755 "$here/guest-init.sh" "$dir/init"
-install -m 755 "$here/rootless.sh" "$dir/case.sh"
+if [[ ${3:-} == --reboot ]]; then
+  install -m 755 "$here/reboot-case.sh" "$dir/case.sh"
+else
+  install -m 755 "$here/rootless.sh" "$dir/case.sh"
+fi
 (cd "$dir";find . -print0|cpio --quiet --owner=0:0 -0 -o -H newc |gzip -1) > "$dir.cpio.gz"
 trap 'rm -f -- "$dir.cpio.gz";cleanup' EXIT
+if [[ ${3:-} == --reboot ]]; then
+  # The disk is created outside the archived tree and cannot name a host drive.
+  python3 "$here/reboot.py" "$2" "$dir.cpio.gz" "$dir"
+  exit
+fi
 report=$(mktemp)
 trap 'rm -f -- "$report" "$dir.cpio.gz";cleanup' EXIT
 timeout -k 3 220 qemu-system-x86_64 -nodefaults -display none -serial stdio -no-reboot -accel tcg -cpu max -smp 2 -m 640 -nic none -kernel "$2" -initrd "$dir.cpio.gz" -append 'console=ttyS0 quiet loglevel=3 rdinit=/init panic=-1' |tee "$report"

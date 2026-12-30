@@ -6,7 +6,12 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mount -t tmpfs tmpfs /tmp
 chmod 1777 /tmp
-mount -t tmpfs tmpfs /home/tester
+if [ -n "$phase" ]; then
+    mount -t ext4 /dev/vda /home/tester || poweroff -f
+    export phase
+else
+    mount -t tmpfs tmpfs /home/tester
+fi
 chown 1000:1000 /home/tester
 echo "Guest $(uname -r)"
 # These are the distro-provided mapping helpers, installed only inside

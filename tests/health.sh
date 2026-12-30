@@ -32,6 +32,15 @@ done
 "$bd" run -d --name service --health-cmd 'test -f /ready' --health-retries 2 \
     --restart on-failure:2 busybox sh -c 'touch /ready; while [ ! -f /exit ]; do sleep .1; done; rm /exit; exit 1'
 await_health service healthy
+# Preserve a matching PID and start tick but simulate a previous boot.
+# The stored process must be ignored even though it is still alive.
+record="$BLOODDOCKER_ROOT/containers/service/process"
+original=$(cat "$record")
+test "${original##*:}" = "$(cat /proc/sys/kernel/random/boot_id)"
+printf '%s' "${original%:*}:00000000-0000-0000-0000-000000000000" >"$record"
+stale=$("$bd" inspect service)
+printf '%s' "$original" >"$record"
+jq -e '.pid==0 and .health=="stopped"' <<<"$stale" >/dev/null
 "$bd" exec service rm /ready
 await_health service unhealthy
 "$bd" inspect service | jq -e '.restarts==0 and .failing_streak>=2' >/dev/null
