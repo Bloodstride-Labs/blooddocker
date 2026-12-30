@@ -10,7 +10,7 @@
   <a href="https://github.com/Bloodstride-Labs/blooddocker/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-b2142a" alt="MIT"></a>
 </p>
 
-**Experimental 0.3.1 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
+**Experimental 0.4.0 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
 
 [Rootless](#rootless-mode) · [Desktop](#desktop) · [Timings](benchmarks/README.md) · [Build](#build) · [Try it offline](#try-it-offline) · [Run a web service](#run-a-web-service) · [Use the Docker CLI](#use-the-docker-cli) · [Compatibility](#compatibility) · [Contribute](CONTRIBUTING.md)
 
@@ -22,7 +22,7 @@ Download `blooddocker-linux-amd64` from a successful [main branch build](https:/
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./blooddocker_0.3.1_amd64.deb
+sudo apt install ./blooddocker_0.4.0_amd64.deb
 blooddocker version
 sudo blooddocker bootstrap
 sudo blooddocker run --rm busybox echo hello
@@ -56,6 +56,43 @@ The default user store is ~/.local/share/blooddocker. Select another private abs
 
 The [rootless tests](tests/rootless.sh) cover an offline BusyBox image, UID and GID mapping, PID 1, dropped capabilities, a read-only root, volume persistence and the Docker client. The [guest test](tests/rootless-vm.sh) boots an isolated Linux kernel in QEMU without a network adapter or host disk. It assigns test-only subordinate ranges in the guest and runs the checks under UID 1000. It exercises the filesystem copy fallback when OverlayFS is unavailable. Rootless resource limits need delegated cgroup controllers and are not covered by that check.
 
+## Restart policies
+
+Apply policies to retained containers. For example, after bootstrapping BusyBox, try a command that exits with an error. Use one consistent engine store.
+
+~~~sh
+sudo blooddocker run -d --name retry --restart on-failure:2 busybox sh -c 'echo attempt; exit 7'
+sudo blooddocker wait retry
+sudo blooddocker logs retry
+sudo blooddocker inspect retry
+sudo blooddocker rm retry
+~~~
+
+The final exit code is 7. The log has three attempts and the restart count is two. The same policy strings work in Compose under restart and in the Docker CLI using --restart.
+
+| Policy | When the workload exits | When serve starts |
+| --- | --- | --- |
+| no | Leave it stopped | No action |
+| on-failure or on-failure:N | Retry nonzero exits. N counts retries beyond the initial launch. | No new attempt |
+| always | Retry unless manually stopped | Restore a previously started container |
+| unless-stopped | Retry unless manually stopped | Respect a recorded manual stop |
+
+Use detached mode for managed workloads. Automatic removal and restart policies conflict. Backoff begins at 100 ms and doubles up to 30 seconds. Running for ten seconds resets the backoff. A manual start resets the retry budget. Stop or kill records the manual decision before signaling the current workload, including during backoff. A failure before exec does not enter an unlimited retry loop. The API server reconciles policies when explicitly started. No system service is installed. Deployment tooling must start the server after a reboot. Review [restart tests](tests/restart.sh) for native, Docker client and Compose behavior.
+
+## Filter a local build context
+
+A root .dockerignore applies to local COPY sources. Dockerfile.dockerignore takes precedence when present. Use one rule per line. Leading and trailing slashes are ignored. Supported forms are literal path components, * and ? inside a component, ** as a full component, comments starting in column one, and ! for later inclusion. The last matching rule wins. A directory rule covers descendants. Explicit COPY of an excluded file fails. Earlier build stages are separate from the local context.
+
+~~~text
+.git
+.env
+**/*.tmp
+logs/
+!logs/public/report.txt
+~~~
+
+Use a small trusted directory. This is a subset of [Docker build context filtering](https://docs.docker.com/build/concepts/context/). Bracket expressions, escapes, parent traversal, mixed double-star components and included symlinks are unsupported. The rule file is limited to 64 KiB and 512 patterns. Dockerfile and the two ignore files are excluded from local COPY. The local .env and .git protections remain in place. See [context tests](tests/context.sh).
+
 ## Rootless performance
 
 All three servers used the same Docker CLI 29.1.3 binary. Each cell shows the median / nearest-rank p95 in milliseconds over three 101-sample rounds on a single WSL2 host. Lower values are faster. The benchmark checked both UID and GID mappings on the running Blooddocker servers.
@@ -75,7 +112,7 @@ The exec difference was small and the older Blooddocker release had a lower exec
 Install the optional GTK 3 package alongside the CLI in a disposable Ubuntu graphical VM or Ubuntu WSL2 with WSLg. Start the desktop as your ordinary login. A terminal asks sudo for a short-lived authorization to run engine commands. The GUI uses the default local store. The package does not create a VM, start a background service or change Docker contexts.
 
 ~~~sh
-sudo apt install ./blooddocker_0.3.1_amd64.deb ./blooddocker-desktop_0.3.1_amd64.deb
+sudo apt install ./blooddocker_0.4.0_amd64.deb ./blooddocker-desktop_0.4.0_amd64.deb
 blooddocker-desktop
 ~~~
 
@@ -238,14 +275,14 @@ The local API uses a bounded worker pool. A cleanup process checks the private e
 
 | Area | Implemented | Current limits |
 | --- | --- | --- |
-| Lifecycle | create, foreground and detached run, start, stop, restart, kill, pause, unpause, wait, inspect, ps, logs, rm | No interactive PTY or restart policies. Pause sends a signal to PID 1. Detached logs combine output streams. |
+| Lifecycle | create, foreground and detached run, start, stop, restart, kill, pause, unpause, wait, inspect, ps, logs, rm | No interactive PTY. Restart policies apply to retained containers. Pause sends a signal to PID 1. Detached logs combine output streams. |
 | Execution | Run commands in a live container, numeric UID, working directory, environment, read-only root | Optional rootless mapping. No arbitrary capabilities, privileged mode or GPU access |
 | Resources | cgroup v2 memory, CPU quota and process limits, basic stats | Requires writable delegated controllers. No global resource management. |
 | Images | Bootstrap, import, pull, list, tag, commit, save, load, export, remove, optional TLS registry login, fetch and push | Linux amd64 tags. No multi-platform selection or incremental pull cache. Load expects the single-layer archive produced by save. |
-| Dockerfile | Multi-stage FROM, --target, COPY --from, WORKDIR, ENV, USER, RUN, CMD, ENTRYPOINT | No BuildKit, layer cache, build secrets, substitution or .dockerignore. Use a narrow context. |
+| Dockerfile | Multi-stage FROM, --target, COPY --from, WORKDIR, ENV, USER, RUN, CMD, ENTRYPOINT | Limited .dockerignore support. No BuildKit, layer cache, build secrets or substitution. Use a narrow context. |
 | Networking | Private loopback, opt-in slirp egress and DNS, shared container namespace, explicit host mode, loopback TCP publishing | No shared bridge, cross-service DNS discovery or UDP forwarding. Default containers have no outgoing internet route. |
 | Storage | Private OverlayFS for --rm with copy fallback, independent copies for retained containers and named volumes, read-only mounts, volume ls/create/inspect/rm | No snapshots of --rm containers or arbitrary host bind mounts |
-| Projects | Named YAML/JSON services, commands, environment, ports, named volumes, dependency order, startup probes, up/ps/down | A subset handled by the Blooddocker CLI. No general Docker Compose plugin compatibility, continuous health monitoring or automatic restart. |
+| Projects | Named YAML/JSON services, commands, environment, ports, named volumes, dependency order, startup probes, up/ps/down | A subset handled by the Blooddocker CLI. Restart policies are supported. No general Docker Compose plugin compatibility or continuous health monitoring. |
 | Docker client | Ping, version, info, Docker Hub pull, image listing, create/start, non-interactive run, wait, logs, inspect, exec, basic volumes and removal | No events, streaming stats, interactive attach, full filtering or remote daemon transport |
 
 Use `--memory 64m --cpus 0.5 --pids-limit 32` before the image name to apply resource limits. Use `--network host` only for trusted processes that explicitly need host networking. The server and CLI must use the same BLOODDOCKER_ROOT if you select a custom store.

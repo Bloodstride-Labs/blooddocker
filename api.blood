@@ -160,7 +160,10 @@ priv fn record(base: str, name: str, detail: bool) -> str needs { Kernel, std.sy
     if detail {
         let yes=pid>0
         let frozen=state=="paused"
-        return "{$common,\"Name\":\"/$name\",\"State\":{\"Status\":\"$state\",\"Running\":$yes,\"Paused\":$frozen,\"Pid\":$pid,\"ExitCode\":$code},\"Config\":{\"Image\":$image,\"Cmd\":$cmd,\"Entrypoint\":$entry,\"Env\":$env,\"WorkingDir\":$cwd,\"Hostname\":\"$name\",\"Labels\":{}},\"HostConfig\":{\"NetworkMode\":\"${cfg.net}\"},\"GraphDriver\":{\"Name\":\"copy\",\"Data\":{}}}"
+        let retry=state=="restarting"
+        let p=parse_restart(std.sys.Fs.read_text("$dir/restart-policy") ?? "no")?
+        let count=number(std.sys.Fs.read_text("$dir/restarts") ?? "0")?
+        return "{$common,\"Name\":\"/$name\",\"State\":{\"Status\":\"$state\",\"Running\":$yes,\"Paused\":$frozen,\"Restarting\":$retry,\"Pid\":$pid,\"ExitCode\":$code},\"Config\":{\"Image\":$image,\"Cmd\":$cmd,\"Entrypoint\":$entry,\"Env\":$env,\"WorkingDir\":$cwd,\"Hostname\":\"$name\",\"Labels\":{}},\"RestartCount\":$count,\"HostConfig\":{\"NetworkMode\":\"${cfg.net}\",\"RestartPolicy\":{\"Name\":\"${p.mode}\",\"MaximumRetryCount\":${p.limit}}},\"GraphDriver\":{\"Name\":\"copy\",\"Data\":{}}}"
     }
     let created=read("$dir/created")?
     let command=std.json.encode(std.text.join(cfg.cmd," "))
@@ -224,7 +227,7 @@ priv fn api_create(base: str, request: Request, doc: std.json.Value, filter: u64
     cfg.pids=field(host,"PidsLimit").as_u64() ?? 0
     cfg.readonly=field(host,"ReadonlyRootfs").as_bool() ?? false
     cfg.mounts=strings(field(host,"Binds"))?
-    prepare(base,name,cfg,field(host,"AutoRemove").as_bool() ?? false)?
+    prepare(base,name,cfg,field(host,"AutoRemove").as_bool() ?? false,restart_spec(host)?)?
     if field(host,"AutoRemove").as_bool() ?? false {
         let location=container(base,name)?
         temporary("$location/auto","1")?
@@ -284,7 +287,7 @@ priv fn handle(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, st
         return
     }
     if get && path=="/version" {
-        reply(fd,"{\"Version\":\"0.3.1\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.44\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"Platform\":{\"Name\":\"Blooddocker\"}}")
+        reply(fd,"{\"Version\":\"0.4.0\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.44\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"Platform\":{\"Name\":\"Blooddocker\"}}")
         return
     }
     if get && path=="/info" {
@@ -293,7 +296,7 @@ priv fn handle(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, st
         for n in names { if running("$base/containers/$n")>0 { mut_count+=1 } }
         let total=names.len()
         let images=directories("$base/images")?.len()
-        reply(fd,"{\"Name\":\"blooddocker\",\"ServerVersion\":\"0.3.1\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"Containers\":$total,\"ContainersRunning\":$mut_count,\"Images\":$images,\"Driver\":\"copy\",\"DockerRootDir\":${std.json.encode(base)}}")
+        reply(fd,"{\"Name\":\"blooddocker\",\"ServerVersion\":\"0.4.0\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"Containers\":$total,\"ContainersRunning\":$mut_count,\"Images\":$images,\"Driver\":\"copy\",\"DockerRootDir\":${std.json.encode(base)}}")
         return
     }
     if get && (path=="/containers/json" || path=="/images/json") {
@@ -377,7 +380,7 @@ priv fn handle(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, st
         else if post && op=="start" { let _=start(base,name,true,filter)? }
         else if post && op=="stop" { terminate(dir,3)? }
         else if post && op=="restart" { terminate(dir,3)?;let _=start(base,name,true,filter)? }
-        else if post && op=="kill" { send(dir,9)? }
+        else if post && op=="kill" { kill_request(dir)? }
         else if delete && parts.len()==3 {
             let force=query(req,"force")
             if force=="1"||force=="true" { terminate(dir,0)? }
@@ -405,6 +408,7 @@ priv fn serve(base: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.St
     say("Listening on unix://$path")
     let filter=compiled_policy()?
     defer { let _=Kernel.unmap(filter.address,filter.size) }
+    reconcile(base,filter.address)?
     run_pool(base,fd,lock,filter.address)?
 }
 
