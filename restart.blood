@@ -93,10 +93,19 @@ priv fn monitor(base: str,dir: str,name: str,cfg: Config,filter: u64,pipe: i32,p
 priv fn stop_managed(dir: str,seconds: u64) needs { Kernel,std.sys.Fs,std.sys.ProcSys } fails { Problem } {
     // Latch before signalling, including during a backoff with no PID.
     write("$dir/manual-stop","1")?
+    let lock=Kernel.open(z("$dir/live.lock"),0x80042,384)
+    check(lock>=0,"cannot open supervisor lock")?
+    defer close_fd(lock)
     let sent=0i32
     for n in 0..(seconds*20+120) {
         let pid=running(dir)
-        if pid==0 && !managed(dir) { return }
+        // The manager marker disappears before the outer supervisor
+        // publishes exit and releases the live lock. Keep checking for
+        // a late process and share the existing stop deadline with cleanup.
+        if pid==0 && !managed(dir) && Kernel.lock(lock,6)==0 {
+            check(running(dir)==0 && !managed(dir),"container restarted while stopping")?
+            return
+        }
         if pid>0 {
             if n>=seconds*20 { send(dir,9) ?? () }
             else if sent!=pid { send(dir,15) ?? ();sent=pid }

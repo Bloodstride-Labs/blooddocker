@@ -40,6 +40,32 @@ expect() {
     exit 1
 }
 "$bd" bootstrap
+# Model the interval after the monitor has removed its marker but
+# before its parent publishes exit and releases the supervisor lock.
+"$bd" create --name handoff --restart always busybox true
+dir="$BLOODDOCKER_ROOT/containers/handoff"
+(
+    exec 9>"$dir/live.lock"
+    flock -x 9
+    touch "$dir/locked"
+    for i in {1..500};do [[ -f "$dir/manual-stop" ]] && break;sleep .01;done
+    test -f "$dir/manual-stop"
+    sleep 2.7
+    printf '0' >"$dir/exit"
+) &
+publisher=$!
+for i in {1..100};do [[ -f "$dir/locked" ]] && break;sleep .01;done
+test -f "$dir/locked"
+"$bd" stop handoff
+if [[ ! -f "$dir/exit" ]];then
+    wait "$publisher"
+    echo "stop returned before exit publication" >&2
+    exit 1
+fi
+wait "$publisher"
+test "$(state handoff)" = exited
+"$bd" rm handoff
+echo 'Managed stop waited for terminal state'
 if "$bd" run -d --restart bad busybox true;then exit 1;fi
 if "$bd" run --rm --restart always busybox true;then exit 1;fi
 "$bd" run -d --name retry --restart=on-failure:2 busybox sh -c 'echo failed; exit 23'
