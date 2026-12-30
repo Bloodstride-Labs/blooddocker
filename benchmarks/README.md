@@ -1,4 +1,48 @@
-# Same-client measurements on WSL2
+# Rootless Blooddocker and Kiri
+
+
+All three servers used the same Docker CLI 29.1.3 binary. Each cell shows the median / nearest-rank p95 in milliseconds over three 101-sample rounds on a single WSL2 host. Lower values are faster. The benchmark checked both UID and GID mappings on the running Blooddocker servers.
+
+| Workload | Rootless 0.3.1 | Kiri 0.3.0 | Rootless 0.3.0 | Median reduction vs Kiri | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Run true | 49.11 / 67.26 | 53.78 / 68.90 | 57.14 / 75.75 | 8.69% | 218 / 303 |
+| Write 1 MiB | 52.19 / 74.17 | 54.64 / 77.01 | 59.56 / 82.47 | 4.48% | 200 / 303 |
+| Exec echo | 33.15 / 45.08 | 33.68 / 45.41 | 33.16 / 43.87 | 1.56% | 170 / 303 |
+
+The exec difference was small and the older Blooddocker release had a lower exec p95. The write median favored Kiri in the middle round. These results are specific to this host and image.
+
+[First round](compiled-031-1.json) · [Second round](compiled-031-2.json) · [Third round](compiled-031-3.json) · [Harness](rootless.py)
+
+### How the comparison works
+
+The Linux lab shared Kiri's WSL2 kernel and storage host. Docker CLI 29.1.3 ran as the benchmark driver for every timed command against an explicit local Unix socket. Both Blooddocker daemons started as a dedicated non-root account through the rootless launcher. The driver verified that each socket belonged to this account and that the actual daemon process mapped namespace ID 0 to its caller with 65,536 subordinate UIDs and GIDs. Kiri 0.3.0 identified itself as Kiri 27.5.1 through its Docker API.
+
+The harness preloads one unique local BusyBox archive into all three stores. Timings exclude server startup and image loading. The same workload loop and fixed randomization seed as the previous comparison are used. Three warmups per engine and workload precede each measured round. No measurements are discarded. Faster pairs count a lower time for Blooddocker in the same interleaved iteration. Server state, background activity and scheduling differ. CPU affinity was not pinned.
+
+- **Run true** includes container creation, /bin/true, waiting and removal.
+- **Write 1 MiB** includes the same lifecycle and 16 blocks of 65,536 bytes in the temporary filesystem. The command verifies the byte count. It does not request durable storage.
+- **Exec echo** issues /bin/echo inside an existing container and checks the output.
+
+### Repeat
+
+Use an isolated Linux lab with a local Kiri Unix socket. Install a dedicated test account with assigned subordinate ranges and a host policy supporting user namespaces. Give the driver permission to select this account and use the Kiri socket. Run only trusted binaries. The test account does not need access to Kiri. The driver removes the generated image and containers at the end.
+
+~~~sh
+for i in 1 2 3
+do
+  sudo python3 benchmarks/rootless.py --account bench --engine "$PWD/out/blooddocker" \
+    --baseline /path/to/blooddocker-0.3.0 --kiri /run/kiri/docker.sock \
+    --samples 101 --out "rootless-local-$i.json"
+done
+~~~
+
+### Implementation and earlier measurements
+
+While the client attaches, the server can prepare a private namespace and overlay for eligible auto-removed jobs. The supervisor waits for a start message before launching a workload. It does not publish ports, attach volumes or run image commands early. There are up to eight warm slots, with an ordinary startup fallback when staging is unavailable. Completed exec inspections can read a single status record. The API server also compiles its libseccomp rules once and the child installs the filter after dropping privileges. An installation failure prevents execution.
+
+The earlier staging-only build had a write p95 of 109.15 ms versus 79.67 ms for Kiri in its pooled data. Its samples are kept separate from the final binary. [First run](rootless-031-1.json) · [Second run](rootless-031-2.json) · [Third run](rootless-031-3.json)
+
+# Earlier privileged comparisons
 
 ## Blooddocker 0.2.3 with automatic execution history cleanup
 

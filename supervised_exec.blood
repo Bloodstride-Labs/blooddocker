@@ -89,7 +89,7 @@ priv fn local_job(session: Session, conn: i32, cfg: Config) needs { Kernel, std.
         Kernel.halt(125)
     }
     let code=wait_for(child)
-    temporary("$root.pending","$code")?
+    temporary("$root.pending","${job.id} $code")?
     move_to("$root.pending","$root.status")?
 }
 

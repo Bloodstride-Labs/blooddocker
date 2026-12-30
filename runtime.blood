@@ -202,6 +202,12 @@ priv fn group_setup(pid: i32, cfg: Config) -> str needs { Kernel, std.sys.Fs, st
 }
 
 priv fn supervise(base: str, dir: str, name: str, cfg: Config, filter: u64, notify: i32) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    let lease=workspace(base,dir,cfg,false)?
+    defer { if lease>=0 { close_fd(lease) } }
+    launch_workspace(base,dir,name,cfg,filter,notify,lease)?
+}
+
+priv fn workspace(base: str, dir: str, cfg: Config, early: bool) -> i32 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     validate_network(cfg)?
     setup_network(base,cfg)?
     check(Kernel.unshare(0x0c020000)==0,"unshare failed: Linux namespaces required")?
@@ -209,16 +215,21 @@ priv fn supervise(base: str, dir: str, name: str, cfg: Config, filter: u64, noti
     // Only --rm workloads use a temporary upper layer. The image is
     // read-locked until the supervisor exits, including the copy fallback.
     let lease=-1i32
-    defer { if lease>=0 { close_fd(lease) } }
+    errdefer { if lease>=0 { close_fd(lease) } }
     if exists("$dir/lower") {
         let src=image_path(base,cfg.image)?
         lease=Kernel.open(z(src),0x90000,0)
         check(lease>=0 && Kernel.lock(lease,5)==0 && read("$src/id")?==read("$dir/lower")?,"base image changed")?
         let opts="lowerdir=$src/rootfs,upperdir=$dir/upper,workdir=$dir/work"
         if Kernel.mount(z("overlay"),z("$dir/rootfs"),z("overlay"),6,z(opts))!=0 {
+            if early { fail problem("use regular copy on start") }
             let _=capture(["/usr/bin/cp","-a","--reflink=auto","--","$src/rootfs/.","$dir/rootfs/"])?
         }
     }
+    lease
+}
+
+priv fn launch_workspace(base: str, dir: str, name: str, cfg: Config, filter: u64, notify: i32, lease: i32) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
     // A copy fallback can launch cp. It must not consume PID 1 of
     // the namespace reserved for the workload.
     check(Kernel.unshare(0x20000000)==0,"PID namespace creation failed")?
@@ -278,6 +289,7 @@ priv fn supervise(base: str, dir: str, name: str, cfg: Config, filter: u64, noti
 
 priv fn start(base: str, name: str, detach: bool, filter: u64) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
     let dir=container(base,name)?
+    if exists("$dir/start.sock") && rendezvous(dir,detach)? { return 0 }
     let cfg=load("$dir/config.json")?
     check(running(dir)==0,"container already running")?
     let fd=live_lock(dir)?
@@ -384,10 +396,40 @@ priv fn policy() -> u64 needs { Kernel } fails { Problem } {
     ctx
 }
 
+@derive(Copy)
+struct FilterImage { address: u64, size: u64 }
+
+// Compile the same libseccomp rules once for forked API workloads.
+// x86-64 sock_fprog is 16 bytes (u16 length, padding, filter pointer).
+// Export directly to an anonymous file and keep only the read-only mapping.
+priv fn compiled_policy() -> FilterImage needs { Kernel } fails { Problem } {
+    let ctx=policy()?
+    defer Kernel.sc_release(ctx)
+    let fd=Kernel.memfd(z("blooddocker-policy"),1)
+    check(fd>=0,"cannot allocate sandbox policy")?
+    defer close_fd(fd)
+    check(Kernel.seek(fd,16,0)==16 && Kernel.export_filter(ctx,fd)==0,"cannot export sandbox policy")?
+    let length=Kernel.seek(fd,0,2)
+    check(length>16 && (length-16)%8==0 && length<=32784,"invalid filter byte count")?
+    let size=length.to_u64()
+    let address=Kernel.map_ro(0,size,1,1,fd,0)
+    check(address!=0 && address!=18446744073709551615u64,"cannot map sandbox policy")?
+    errdefer { let _=Kernel.unmap(address,size) }
+    let header=std.bytes.Bytes.new()
+    header.push_u64_le((size-16)/8)
+    header.push_u64_le(address+16)
+    check(Kernel.seek(fd,0,0)==0 && output(fd,header.view_of()),"cannot initialize sandbox policy")?
+    FilterImage { address,size }
+}
+
 priv fn sandbox(inherited: u64) needs { Kernel } fails { Problem } {
-    // Each workload is a fork. It applies the same rules to itself after
-    // dropping privileges, with a private copy of the inherited context.
-    let ctx=if inherited==0 { policy()? } else { inherited }
+    if inherited!=0 {
+        // PR_SET_SECCOMP, SECCOMP_MODE_FILTER. Called after no_new_privs
+        // and the UID/GID change. Installation failure always blocks exec.
+        check(Kernel.prctl(22,2,inherited,0,0)==0,"cannot install compiled seccomp filter")?
+        return
+    }
+    let ctx=policy()?
     defer Kernel.sc_release(ctx)
     check(Kernel.sc_load(ctx)==0,"cannot install seccomp filter")?
 }
