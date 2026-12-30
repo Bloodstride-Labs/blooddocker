@@ -146,7 +146,7 @@ priv fn jail(base: str, dir: str, name: str, cfg: Config) needs { Kernel, std.sy
     check(Kernel.cd(z(fs))==0 && Kernel.root(z("."))==0,"chroot failed")?
 }
 
-priv fn launch(cfg: Config, argv: Vec<str>) needs { Kernel, std.sys.ProcSys } fails { Problem } {
+priv fn launch(cfg: Config, argv: Vec<str>, filter: u64) needs { Kernel, std.sys.ProcSys } fails { Problem } {
     check(argv.len()>0 && !argv[0].is_empty(),"missing command")?
     check(Kernel.cd(z(cfg.cwd))==0,"cannot enter working directory")?
     check(Kernel.clear_groups(0,0)==0,"cannot clear supplementary groups")?
@@ -156,7 +156,7 @@ priv fn launch(cfg: Config, argv: Vec<str>) needs { Kernel, std.sys.ProcSys } fa
         check(Kernel.prctl(24,i,0,0,0)==0,"cannot drop capability")?
     }
     check(Kernel.group(cfg.uid)==0 && Kernel.user(cfg.uid)==0,"cannot switch user")?
-    sandbox()?
+    sandbox(filter)?
     let _=Kernel.mask(18)
     check(Kernel.close_range(3,4294967295,4)==0,"cannot seal inherited descriptors")?
     if argv[0].contains("/") {
@@ -201,7 +201,7 @@ priv fn group_setup(pid: i32, cfg: Config) -> str needs { Kernel, std.sys.Fs, st
     cg
 }
 
-priv fn supervise(base: str, dir: str, name: str, cfg: Config) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+priv fn supervise(base: str, dir: str, name: str, cfg: Config, filter: u64, notify: i32) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
     validate_network(cfg)?
     setup_network(base,cfg)?
     check(Kernel.unshare(0x2c020000)==0,"unshare failed: Linux namespaces required")?
@@ -235,7 +235,7 @@ priv fn supervise(base: str, dir: str, name: str, cfg: Config) -> u8 needs { Ker
             jail(base,dir,name,cfg)?
             let argv=cfg.entry.clone()
             for arg in cfg.cmd { argv.push(arg.clone()) }
-            launch(cfg,argv)?
+            launch(cfg,argv,filter)?
         } catch { Problem { message } => {
             let _=Kernel.write_fd(handshake[1],b"!",1)
             child_fail(message)
@@ -258,15 +258,22 @@ priv fn supervise(base: str, dir: str, name: str, cfg: Config) -> u8 needs { Ker
     let failed=Vec.filled<u8>(1,0)
     let result=Kernel.read_fd(handshake[0],mut failed,1)
     close_fd(handshake[0])
+    let listener=if result==0 && notify>=0 && filter!=0 && lease<0 { listen_exec(dir) } else { -1i32 }
     if result==0 {
         lifecycle(dir,"process",stamp)?
+        if notify>=0 { let _=Kernel.write_fd(notify,b"1",1) }
     }
-    let code=wait_for(child)
+    let code=if listener>=0 {
+        let session=Session { base:base.clone(),dir:dir.clone(),id:resource_id(dir)?,stamp,main_pid:child,filter }
+        let status=reap_service(session,listener,cfg)
+        std.sys.Fs.remove("$dir/command.sock") ?? ()
+        status
+    } else { wait_for(child) }
     if !group.is_empty() { remove_group(group) }
     code
 }
 
-priv fn start(base: str, name: str, detach: bool) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+priv fn start(base: str, name: str, detach: bool, filter: u64) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
     let dir=container(base,name)?
     let cfg=load("$dir/config.json")?
     check(running(dir)==0,"container already running")?
@@ -275,14 +282,25 @@ priv fn start(base: str, name: str, detach: bool) -> u8 needs { Kernel, std.sys.
     std.sys.Fs.remove("$dir/paused") ?? ()
     if exists("$dir/exit") { std.sys.Fs.remove("$dir/exit") ?? () }
     std.sys.Fs.remove("$dir/process") ?? ()
+    // A short command may have exited before the caller's first poll.
+    // Notify once after execve, or report failure on pipe closure.
+    let notice=Vec.filled<i32>(2,-1)
+    if detach { check(Kernel.pipe(mut notice,0x80000)==0,"cannot open start pipe")? }
     let supervisor=Kernel.fork()
-    check(supervisor>=0,"cannot start supervisor")?
+    if supervisor<0 {
+        if detach { close_fd(notice[0]);close_fd(notice[1]) }
+        fail problem("cannot start supervisor")
+    }
     if supervisor==0 {
         if detach {
             // Do not retain the control connection or a Compose project
-            // lock in a detached supervisor. Only the live lock survives.
-            if fd>3 { let _=Kernel.close_range(3,(fd-1).to_u32(),0) }
-            let _=Kernel.close_range((fd+1).to_u32(),4294967295,0)
+            // lock in a detached supervisor. The live lock and notice
+            // writer are the only two non-stdio descriptors to retain.
+            let lo=if fd<notice[1] { fd } else { notice[1] }
+            let hi=if fd>notice[1] { fd } else { notice[1] }
+            if lo>3 { let _=Kernel.close_range(3,(lo-1).to_u32(),0) }
+            if hi>lo+1 { let _=Kernel.close_range((lo+1).to_u32(),(hi-1).to_u32(),0) }
+            let _=Kernel.close_range((hi+1).to_u32(),4294967295,0)
             let _=Kernel.session()
             let log=Kernel.open(z("$dir/log"),0x441,384)
             let input=Kernel.open(z("/dev/null"),0,0)
@@ -291,54 +309,51 @@ priv fn start(base: str, name: str, detach: bool) -> u8 needs { Kernel, std.sys.
             let _=Kernel.redirect(log,1)
             let _=Kernel.redirect(log,2)
         }
-        let code=try { supervise(base,dir,name,cfg)? } catch {
+        let code=try { supervise(base,dir,name,cfg,filter,notice[1])? } catch {
             Problem { message } => { std.sys.Stdio.eprintln("blooddocker: $message"); 125u8 }
         }
         lifecycle(dir,"exit","$code") ?? ()
+        close_fd(fd)
+        if detach { close_fd(notice[1]) }
         Kernel.halt(code.to_i32())
     }
     if !detach { return wait_for(supervisor) }
-    for _i in 0..20000u64 {
-        if exists("$dir/exit") {
-            let code=read("$dir/exit")?
-            if code=="125" { fail problem("start failed: inspect logs for $name") }
-            return 0
-        }
-        if running(dir)>0 { return 0 }
-        let _=Kernel.sleep(250)
-    }
-    fail problem("timed out waiting for supervisor")
+    close_fd(notice[1])
+    defer close_fd(notice[0])
+    let watch: Vec<i32> = [notice[0],1]
+    check(Kernel.poll(mut watch,1,5000)>0,"timed out waiting for supervisor")?
+    let byte=Vec.filled<u8>(1,0)
+    check(Kernel.read_fd(notice[0],mut byte,1)==1,"start failed: inspect logs for $name")?
+    0
 }
 
-priv fn enter(dir: str, argv: Vec<str>) -> u8 needs { Kernel, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+priv fn enter(dir: str, argv: Vec<str>, in_child: bool, filter: u64, expected: str) -> u8 needs { Kernel, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
     let cfg=load("$dir/config.json")?
     let pid=running(dir)
     check(pid>1 && !argv.is_empty(),"exec needs a running container and command")?
     let root=Kernel.open(z("/proc/$pid/root"),0x90000,0)
     check(root>=0,"cannot open container root")?
     defer close_fd(root)
-    let handles=Vec.new<i32>()
-    for key in ["ipc","uts","net","pid","mnt"] {
-        if key=="net" && cfg.net=="host" { continue }
-        let handle=Kernel.open(z("/proc/$pid/ns/$key"),0x80000,0)
-        check(handle>=0,"namespace missing")?
-        handles.push(handle)
+    let handle=Kernel.pidfd(pid,0)
+    check(handle>=0,"container process is gone")?
+    defer close_fd(handle)
+    check(running(dir)==pid && (expected.is_empty() || identity(pid)==expected),"container changed")?
+    if !in_child {
+        let child=Kernel.fork()
+        check(child>=0,"exec fork failed")?
+        if child>0 { return wait_for(child) }
     }
-    check(running(dir)==pid,"container changed")?
-    let child=Kernel.fork()
-    check(child>=0,"exec fork failed")?
-    if child>0 { return wait_for(child) }
     if cfg.memory>0 || cfg.pids>0 || cfg.cpu_quota>0 {
         if !join_group(pid) { child_fail("cannot join resource group") }
     }
-    for handle in handles {
-        if Kernel.enter(handle,0)!=0 { child_fail("cannot enter container namespace") }
-    }
+    // Linux 5.8+ joins all selected namespaces atomically via a pidfd.
+    let mask=if cfg.net=="host" { 0x2c020000i32 } else { 0x6c020000i32 }
+    if Kernel.enter(handle,mask)!=0 { child_fail("cannot enter container namespaces") }
     let forked=Kernel.fork()
     if forked<0 { child_fail("exec fork failed") }
     if forked>0 { Kernel.halt(wait_for(forked).to_i32()) }
     if Kernel.fcd(root)!=0 || Kernel.root(z("."))!=0 { child_fail("cannot enter root") }
-    try { launch(cfg,argv)? } catch { Problem { message } => child_fail(message) }
+    try { launch(cfg,argv,filter)? } catch { Problem { message } => child_fail(message) }
     Kernel.halt(125)
     125
 }
@@ -355,14 +370,22 @@ priv fn join_group(pid: i32) -> bool needs { Kernel } {
     catch { Problem { .. } => false }
 }
 
-priv fn sandbox() needs { Kernel } fails { Problem } {
+priv fn policy() -> u64 needs { Kernel } fails { Problem } {
     let ctx=Kernel.sc_init(0x7fff0000)
     check(ctx!=0,"cannot initialize seccomp")?
-    defer Kernel.sc_release(ctx)
+    errdefer Kernel.sc_release(ctx)
     for name in ["mount","umount2","pivot_root","chroot","setns","unshare","bpf","ptrace","process_vm_readv","process_vm_writev","open_by_handle_at","init_module","finit_module","delete_module","kexec_load","kexec_file_load","reboot","keyctl","add_key","request_key","perf_event_open","userfaultfd","swapon","swapoff","iopl","ioperm","fsopen","fsmount","open_tree","move_mount","mount_setattr","io_uring_setup"] {
         let nr=Kernel.sc_lookup(z(name))
         if nr>=0 { check(Kernel.sc_rule(ctx,0x50001,nr,0)==0,"cannot set seccomp rule")? }
     }
+    ctx
+}
+
+priv fn sandbox(inherited: u64) needs { Kernel } fails { Problem } {
+    // Each workload is a fork. It applies the same rules to itself after
+    // dropping privileges, with a private copy of the inherited context.
+    let ctx=if inherited==0 { policy()? } else { inherited }
+    defer Kernel.sc_release(ctx)
     check(Kernel.sc_load(ctx)==0,"cannot install seccomp filter")?
 }
 priv fn remove_group(path: str) needs { Kernel } {

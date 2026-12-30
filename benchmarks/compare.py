@@ -13,20 +13,6 @@ import tempfile
 import time
 import uuid
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--docker", required=True, help="explicit local Docker Unix socket")
-parser.add_argument("--kiri", required=True, help="explicit local Kiri Unix socket")
-parser.add_argument("--engine", required=True)
-parser.add_argument("--baseline")
-parser.add_argument("--podman-socket", help="use Docker CLI for ALL engines")
-parser.add_argument("--samples", type=int, default=31)
-parser.add_argument("--out", required=True)
-args = parser.parse_args()
-if args.samples < 3 or not all(Path(path).is_socket() for path in [args.docker, args.kiri]):
-    parser.error("use two local sockets and at least three samples")
-if os.path.samefile(args.docker, args.kiri):
-    parser.error("the two sockets must be distinct")
-
 def call(cmd, *rest, limit=40):
     p = subprocess.run([*cmd, *rest], capture_output=True, timeout=limit)
     if p.returncode:
@@ -78,54 +64,73 @@ def measure(commands, tag, count):
                   round(sorted(times)[math.ceil(.95*len(times))-1], 3), flush=True)
     return samples
 
-with tempfile.TemporaryDirectory(prefix="bd-compare-") as tmp:
-    os.environ.pop("DOCKER_CONTEXT", None)
-    os.environ.pop("DOCKER_HOST", None)
-    os.environ["DOCKER_CONFIG"] = tmp + "/client"
-    os.environ["BLOODDOCKER_ROOT"] = tmp + "/store"
-    docker = ["docker", "-H", "unix://" + args.docker]
-    kiri = ["docker", "-H", "unix://" + args.kiri]
-    podman = ["podman", "--cgroup-manager", "cgroupfs"]
-    bd = [args.engine]
-    commands = {"Blooddocker": bd, "Docker": docker, "Podman": podman, "Kiri": kiri}
-    if args.baseline:
-        commands["Blooddocker-base"] = [args.baseline]
-    versions = {name: call(cmd, "version", "--format", "{{.Server.Version}} {{.Server.Platform.Name}}").decode()
-                for name, cmd in [("Kiri", kiri), ("Docker", docker)]}
-    versions["Podman"] = call(podman, "--version").decode()
-    versions["Docker CLI"] = call(["docker"], "--version").decode()
-    versions["Blooddocker"] = call(bd, "version").decode()
-    if "kiri" not in versions["Kiri"].lower() or "kiri" in versions["Docker"].lower():
-        raise ValueError("Check the selected engines")
-    print(versions, flush=True)
-    tag = "localhost/bd-" + uuid.uuid4().hex + ":perf"
-    archive = tmp + "/image.tar"
-    call(bd, "bootstrap", tag)
-    call(bd, "save", "-o", archive, tag)
-    loaded = []
-    try:
-        for cmd in [docker, podman, kiri]:
-            call(cmd, "load", "-i", archive)
-            loaded.append(cmd)
-        if args.podman_socket:
-            if not Path(args.podman_socket).is_socket() or args.baseline:
-                raise ValueError("provide a Podman socket and omit --baseline")
-            proc = subprocess.Popen([*bd, "serve"], stdout=subprocess.DEVNULL)
-            try:
-                sock = os.environ["BLOODDOCKER_ROOT"] + "/engine.sock"
-                for i in range(100):
-                    if Path(sock).is_socket():
-                        break
-                    time.sleep(.02)
-                commands["Blooddocker"] = ["docker", "-H", "unix://" + sock]
-                commands["Podman"] = ["docker", "-H", "unix://" + args.podman_socket]
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--docker", required=True, help="explicit local Docker Unix socket")
+    parser.add_argument("--kiri", required=True, help="explicit local Kiri Unix socket")
+    parser.add_argument("--engine", required=True)
+    parser.add_argument("--baseline")
+    parser.add_argument("--podman-socket", help="use Docker CLI for ALL engines")
+    parser.add_argument("--samples", type=int, default=31)
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+    if args.samples < 3 or not all(Path(path).is_socket() for path in [args.docker, args.kiri]):
+        parser.error("use two local sockets and at least three samples")
+    if os.path.samefile(args.docker, args.kiri):
+        parser.error("the two sockets must be distinct")
+
+    with tempfile.TemporaryDirectory(prefix="bd-compare-") as tmp:
+        os.environ.pop("DOCKER_CONTEXT", None)
+        os.environ.pop("DOCKER_HOST", None)
+        os.environ["DOCKER_CONFIG"] = tmp + "/client"
+        os.environ["BLOODDOCKER_ROOT"] = tmp + "/store"
+        docker = ["docker", "-H", "unix://" + args.docker]
+        kiri = ["docker", "-H", "unix://" + args.kiri]
+        podman = ["podman", "--cgroup-manager", "cgroupfs"]
+        bd = [args.engine]
+        commands = {"Blooddocker": bd, "Docker": docker, "Podman": podman, "Kiri": kiri}
+        if args.baseline:
+            commands["Blooddocker-base"] = [args.baseline]
+        versions = {name: call(cmd, "version", "--format", "{{.Server.Version}} {{.Server.Platform.Name}}").decode()
+                    for name, cmd in [("Kiri", kiri), ("Docker", docker)]}
+        versions["Podman"] = call(podman, "--version").decode()
+        versions["Docker CLI"] = call(["docker"], "--version").decode()
+        versions["Blooddocker"] = call(bd, "version").decode()
+        if "kiri" not in versions["Kiri"].lower() or "kiri" in versions["Docker"].lower():
+            raise ValueError("Check the selected engines")
+        print(versions, flush=True)
+        tag = "localhost/bd-" + uuid.uuid4().hex + ":perf"
+        archive = tmp + "/image.tar"
+        call(bd, "bootstrap", tag)
+        call(bd, "save", "-o", archive, tag)
+        loaded = []
+        try:
+            for cmd in [docker, podman, kiri]:
+                call(cmd, "load", "-i", archive)
+                loaded.append(cmd)
+            if args.podman_socket:
+                if not Path(args.podman_socket).is_socket() or args.baseline:
+                    raise ValueError("provide a Podman socket and omit --baseline")
+                proc = subprocess.Popen([*bd, "serve"], stdout=subprocess.DEVNULL)
+                try:
+                    sock = os.environ["BLOODDOCKER_ROOT"] + "/engine.sock"
+                    for i in range(100):
+                        if Path(sock).is_socket():
+                            break
+                        time.sleep(.02)
+                    commands["Blooddocker"] = ["docker", "-H", "unix://" + sock]
+                    commands["Podman"] = ["docker", "-H", "unix://" + args.podman_socket]
+                    results = measure(commands, tag, args.samples)
+                finally:
+                    proc.terminate()
+                    proc.wait(5)
+            else:
                 results = measure(commands, tag, args.samples)
-            finally:
-                proc.terminate()
-                proc.wait(5)
-        else:
-            results = measure(commands, tag, args.samples)
-        Path(args.out).write_text(json.dumps({"versions": versions, "elapsed_ms": results}, indent=2)+"\n")
-    finally:
-        for cmd in reversed(loaded):
-            call(cmd, "rmi", tag)
+            Path(args.out).write_text(json.dumps({"versions": versions, "elapsed_ms": results}, indent=2)+"\n")
+        finally:
+            for cmd in reversed(loaded):
+                call(cmd, "rmi", tag)
+
+
+if __name__ == "__main__":
+    main()
