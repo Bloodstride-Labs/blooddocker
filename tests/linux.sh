@@ -53,7 +53,26 @@ test "$("$bd" logs kept)" = saved
 "$bd" commit kept result
 "$bd" export kept fs.tar
 tar -xOf fs.tar ./value | grep -q saved
-"$bd" rm kept
+# Hold the supervisor lock briefly *after* the exit file is visible.
+# Removal must stop at the lock and then succeed without another command.
+python3 - "$bd" "$BLOODDOCKER_ROOT/containers/kept/live.lock" <<'PY'
+import fcntl
+import subprocess
+import sys
+import time
+
+with open(sys.argv[2], "r+") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    remove = subprocess.Popen([sys.argv[1], "rm", "kept"])
+    time.sleep(.25)
+    assert remove.poll() is None, "removal ignored or failed on a finishing supervisor"
+assert remove.wait(5) == 0
+PY
+for i in {1..8}; do
+  "$bd" run -d --name quick busybox true >/dev/null
+  test "$("$bd" wait quick)" = 0
+  "$bd" rm quick >/dev/null
+done
 "$bd" tag result transfer
 "$bd" save -o transfer.tar transfer
 "$bd" rmi transfer
@@ -90,6 +109,8 @@ YAML
 "$bd" compose ps | grep -q 'check-second'
 reject "$bd" volume rm work
 "$bd" exec check-first cat /data/key | grep -q first
+"$bd" compose down
+"$bd" compose up
 "$bd" compose down
 "$bd" run --rm -v work:/work:ro busybox sh -c 'test "$(cat /work/key)" = first && ! touch /work/fail'
 "$bd" volume rm work
@@ -138,7 +159,10 @@ test "$(client wait batch)" = 0
 test "$(client logs batch)" = batch-result
 test "$(client inspect --format '{{.State.Status}}' batch)" = exited
 client rm batch
-test "$(client run --rm --name attached busybox echo attached-result)" = attached-result
+for i in {1..5}; do
+  test "$(client run --rm --name attached busybox echo attached-result)" = attached-result
+  test ! -e "$BLOODDOCKER_ROOT/containers/attached/config.json"
+done
 client volume create api-data
 client volume inspect api-data | jq -e '.[0].Name=="api-data"' >/dev/null
 client volume rm api-data
