@@ -159,11 +159,23 @@ priv fn record(base: str, name: str, detail: bool) -> str needs { Kernel, std.sy
     let common="\"Id\":\"$id\",\"Image\":$image,\"Labels\":{},\"Mounts\":[],\"NetworkSettings\":{\"Networks\":{},\"Ports\":{$bindings}}"
     if detail {
         let yes=pid>0
+        let health=""
+        let hc=""
+        let probe=health_config(dir)?
+        if !probe.argv.is_empty() {
+            let parts: Vec<str> = ["CMD"]
+            for word in probe.argv { parts.push(word.clone()) }
+            hc=",\"Healthcheck\":{\"Test\":${std.json.encode(parts)},\"Interval\":${probe.interval*1000000000},\"Timeout\":${probe.timeout*1000000000},\"Retries\":${probe.retries}}"
+            if yes {
+                let h=health_state(dir)?
+                health=",\"Health\":{\"Status\":${std.json.encode(h.status)},\"FailingStreak\":${h.failures},\"Log\":[]}"
+            }
+        }
         let frozen=state=="paused"
         let retry=state=="restarting"
         let p=parse_restart(std.sys.Fs.read_text("$dir/restart-policy") ?? "no")?
         let count=number(std.sys.Fs.read_text("$dir/restarts") ?? "0")?
-        return "{$common,\"Name\":\"/$name\",\"State\":{\"Status\":\"$state\",\"Running\":$yes,\"Paused\":$frozen,\"Restarting\":$retry,\"Pid\":$pid,\"ExitCode\":$code},\"Config\":{\"Image\":$image,\"Cmd\":$cmd,\"Entrypoint\":$entry,\"Env\":$env,\"WorkingDir\":$cwd,\"Hostname\":\"$name\",\"Labels\":{}},\"RestartCount\":$count,\"HostConfig\":{\"NetworkMode\":\"${cfg.net}\",\"RestartPolicy\":{\"Name\":\"${p.mode}\",\"MaximumRetryCount\":${p.limit}}},\"GraphDriver\":{\"Name\":\"copy\",\"Data\":{}}}"
+        return "{$common,\"Name\":\"/$name\",\"State\":{\"Status\":\"$state\",\"Running\":$yes,\"Paused\":$frozen,\"Restarting\":$retry,\"Pid\":$pid,\"ExitCode\":$code$health},\"Config\":{\"Image\":$image,\"Cmd\":$cmd,\"Entrypoint\":$entry,\"Env\":$env,\"WorkingDir\":$cwd,\"Hostname\":\"$name\",\"Labels\":{}$hc},\"RestartCount\":$count,\"HostConfig\":{\"NetworkMode\":\"${cfg.net}\",\"RestartPolicy\":{\"Name\":\"${p.mode}\",\"MaximumRetryCount\":${p.limit}}},\"GraphDriver\":{\"Name\":\"copy\",\"Data\":{}}}"
     }
     let created=read("$dir/created")?
     let command=std.json.encode(std.text.join(cfg.cmd," "))
@@ -227,7 +239,7 @@ priv fn api_create(base: str, request: Request, doc: std.json.Value, filter: u64
     cfg.pids=field(host,"PidsLimit").as_u64() ?? 0
     cfg.readonly=field(host,"ReadonlyRootfs").as_bool() ?? false
     cfg.mounts=strings(field(host,"Binds"))?
-    prepare(base,name,cfg,field(host,"AutoRemove").as_bool() ?? false,restart_spec(host)?)?
+    prepare(base,name,cfg,field(host,"AutoRemove").as_bool() ?? false,restart_spec(host)?,api_probe(field(doc,"Healthcheck"))?)?
     if field(host,"AutoRemove").as_bool() ?? false {
         let location=container(base,name)?
         temporary("$location/auto","1")?
@@ -287,7 +299,7 @@ priv fn handle(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, st
         return
     }
     if get && path=="/version" {
-        reply(fd,"{\"Version\":\"0.4.0\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.44\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"Platform\":{\"Name\":\"Blooddocker\"}}")
+        reply(fd,"{\"Version\":\"0.5.0\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.44\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"Platform\":{\"Name\":\"Blooddocker\"}}")
         return
     }
     if get && path=="/info" {
@@ -296,7 +308,7 @@ priv fn handle(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, st
         for n in names { if running("$base/containers/$n")>0 { mut_count+=1 } }
         let total=names.len()
         let images=directories("$base/images")?.len()
-        reply(fd,"{\"Name\":\"blooddocker\",\"ServerVersion\":\"0.4.0\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"Containers\":$total,\"ContainersRunning\":$mut_count,\"Images\":$images,\"Driver\":\"copy\",\"DockerRootDir\":${std.json.encode(base)}}")
+        reply(fd,"{\"Name\":\"blooddocker\",\"ServerVersion\":\"0.5.0\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"Containers\":$total,\"ContainersRunning\":$mut_count,\"Images\":$images,\"Driver\":\"copy\",\"DockerRootDir\":${std.json.encode(base)}}")
         return
     }
     if get && (path=="/containers/json" || path=="/images/json") {

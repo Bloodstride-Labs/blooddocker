@@ -87,6 +87,8 @@ priv fn compose(base: str, argv: Vec<str>) needs { Kernel, std.sys.Process, std.
         let _=parse_restart(restart)?
         check(name.len()<=63,"service name too long")?
         if action=="config" { say("$name\t${string(spec,"image")}");continue }
+        let health=field(spec,"healthcheck")
+        let probe=if health.is_null() { Probe {} } else { probe_config(health)? }
         if action=="up" {
             for dep in dependencies(spec)? {
                 let upstream=container(base,"$project-$dep")?
@@ -97,10 +99,11 @@ priv fn compose(base: str, argv: Vec<str>) needs { Kernel, std.sys.Process, std.
             check((read("$dir/project") ?? "")==project,"unrelated container named $name")?
         } else if action=="up" {
             let cfg=service_config(base,spec)?
-            prepare(base,name,cfg,false,restart)?
+            prepare(base,name,cfg,false,restart,probe)?
             write("$dir/project",project)?
         } else { continue }
         if action=="up" {
+            check(std.json.encode(health_config(dir)?)==std.json.encode(probe),"healthcheck changed, run compose down before up")?
             if running(dir)==0 && !managed(dir) { let _=start(base,name,true,0)? }
             if wait && !field(spec,"healthcheck").is_null() { wait_service(dir,service,"service_healthy",spec)? }
             say("$name\t${status(dir)}")

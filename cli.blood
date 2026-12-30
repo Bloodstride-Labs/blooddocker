@@ -1,7 +1,7 @@
 namespace blooddocker
 
 priv fn help() needs { Kernel, std.sys.Stdio, std.sys.ProcSys } {
-    say("blooddocker 0.4.0  |  Linux container engine")
+    say("blooddocker 0.5.0  |  Linux container engine")
     say("  rootless COMMAND | rootless shell   use mapped subordinate IDs")
     say("  bootstrap [IMAGE]                  make a local BusyBox image")
     say("  pull IMAGE[:TAG]                   fetch a public Docker Hub image")
@@ -14,6 +14,7 @@ priv fn help() needs { Kernel, std.sys.Stdio, std.sys.ProcSys } {
     say("    --name NAME  -d  --rm  --pull=never  -e K=V  -v VOLUME:/path[:ro]")
     say("    -p HOST:PORT  --network none|slirp|host|container:NAME  -w /dir  --user UID  --read-only")
     say("    --restart no|on-failure[:N]|always|unless-stopped")
+    say("    --health-cmd CMD [--health-interval 1s] [--health-timeout 3s] [--health-retries 3]")
     say("    --cpus N  --memory BYTES  --pids-limit N  --entrypoint PATH")
     say("  ps [-a] | stats NAME | port NAME | inspect NAME | logs [--tail N] NAME | wait NAME")
     say("  start|stop|restart|kill|pause|unpause|rm NAME")
@@ -24,7 +25,7 @@ priv fn help() needs { Kernel, std.sys.Stdio, std.sys.ProcSys } {
     say("  serve                              listen on a local Unix socket")
 }
 
-priv fn prepare(base: str, name: str, cfg: Config, transient: bool, restart: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+priv fn prepare(base: str, name: str, cfg: Config, transient: bool, restart: str, probe: Probe) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     let dir=container(base,name)?
     check(name.len()<=63,"container name too long")?
     check(!cfg.entry.is_empty() || !cfg.cmd.is_empty(),"image requires a command")?
@@ -67,7 +68,11 @@ priv fn prepare(base: str, name: str, cfg: Config, transient: bool, restart: str
         write("$tmp/id",unique)?
         write("$tmp/created","${Kernel.now(0)}")?
     }
-    if policy.mode!="no" { write("$tmp/restart-policy",restart)? }
+    if !probe.argv.is_empty() {
+        check(!transient,"health checks require a retained container")?
+        write("$tmp/probe",std.json.encode(validated_probe(probe)?))?
+    }
+    if policy.mode!="no" || !probe.argv.is_empty() { write("$tmp/restart-policy",restart)? }
     let lookup="$base/by-id/$unique"
     temporary(lookup,name)?
     errdefer { std.sys.Fs.remove(lookup) ?? () }
@@ -114,6 +119,8 @@ priv fn options(base: str, args: Vec<str>, now: bool) -> u8 needs { Kernel, std.
     let clean_up=false
     let local_only=false
     let restart="no"
+    let probe=Probe {}
+    let checking=false
     let at=1u64
     let user=false
     let cwd=false
@@ -130,7 +137,12 @@ priv fn options(base: str, args: Vec<str>, now: bool) -> u8 needs { Kernel, std.
         if flag=="-i" || flag=="--interactive" { continue }
         let value=require_arg(args,at)?
         at+=1
-        if flag=="--restart" { restart=value.clone() }
+        if flag.starts_with("--health-") { checking=true }
+        if flag=="--health-cmd" { probe.argv=["/bin/sh","-c",value.clone()] }
+        else if flag=="--health-interval" { probe.interval=cli_duration(value)? }
+        else if flag=="--health-timeout" { probe.timeout=cli_duration(value)? }
+        else if flag=="--health-retries" { probe.retries=number(value)? }
+        else if flag=="--restart" { restart=value.clone() }
         else if flag=="--name" { name=value.clone() }
         else if flag=="-p" || flag=="--publish" { cfg.ports.push(value.clone()) }
         else if flag=="--network" { cfg.net=value.clone() }
@@ -151,6 +163,10 @@ priv fn options(base: str, args: Vec<str>, now: bool) -> u8 needs { Kernel, std.
     }
     check(!clean_up || (now && !detach),"--rm requires a foreground run")?
     let _=parse_restart(restart)?
+    if checking {
+        let _=validated_probe(probe)?
+        check(!clean_up && (!now || detach),"health checks require a retained detached container")?
+    }
     check(restart=="no" || (!clean_up && (!now || detach)),"restart requires a retained detached container")?
     let tag=require_arg(args,at)?
     if !local_only && !exists(image_dir(base,tag)?) { pull(base,tag)? }
@@ -164,7 +180,7 @@ priv fn options(base: str, args: Vec<str>, now: bool) -> u8 needs { Kernel, std.
     for value in env { set_env(mut cfg,value)? }
     cfg.image=tag.clone()
     cfg.cmd=if at+1<args.len() || entry { rest(args,at+1) } else { defaults.cmd.clone() }
-    prepare(base,name,cfg,clean_up,restart)?
+    prepare(base,name,cfg,clean_up,restart,probe)?
     if !now { say(name);return 0 }
     let code=start(base,name,detach,0)?
     if detach { say(name) }
@@ -210,7 +226,7 @@ priv fn volume(base: str,args: Vec<str>) needs { Kernel, std.sys.Fs, std.sys.Std
 
 priv fn dispatch(args: Vec<str>) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Problem } {
     if args.len()==0 || args[0]=="help" || args[0]=="--help" { help(); return 0 }
-    if args[0]=="version" || args[0]=="--version" { say("blooddocker 0.4.0"); return 0 }
+    if args[0]=="version" || args[0]=="--version" { say("blooddocker 0.5.0"); return 0 }
     let base=setup()?
     let cmd=args[0]
     if cmd=="login" || cmd=="logout" || cmd=="push" || cmd=="fetch" {
@@ -312,7 +328,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Kernel, std.sys.Process, std.sys.
         let data=read("$dir/config.json")?
         let policy=std.json.encode(std.sys.Fs.read_text("$dir/restart-policy") ?? "no")
         let count=number(std.sys.Fs.read_text("$dir/restarts") ?? "0")?
-        say("{\"name\":\"$name\",\"state\":\"${status(dir)}\",\"pid\":${running(dir)},\"restart\":$policy,\"restarts\":$count,\"config\":$data}")
+        let h=health_state(dir)?
+        say("{\"name\":\"$name\",\"health\":\"${h.status}\",\"checks\":${h.checks},\"failing_streak\":${h.failures},\"state\":\"${status(dir)}\",\"pid\":${running(dir)},\"restart\":$policy,\"restarts\":$count,\"config\":$data}")
         return 0
     }
     if cmd=="exec" { return enter(dir,rest(args,2),false,0,"")? }

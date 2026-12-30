@@ -49,7 +49,7 @@ priv fn retry_delay(attempts: u64) -> u64 {
 // A monitor owns the existing live lock across attempts. The attempt
 // process unshares fresh namespaces and tears down ports and cgroups.
 // Only the initial attempt inherits the caller's readiness pipe.
-priv fn monitor(base: str,dir: str,name: str,cfg: Config,filter: u64,pipe: i32,p: Restart) -> u8 needs { Kernel,std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.ProcSys } fails { Problem } {
+priv fn monitor(base: str,dir: str,name: str,cfg: Config,filter: u64,pipe: i32,p: Restart,probe: Probe) -> u8 needs { Kernel,std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.ProcSys } fails { Problem } {
     let token=identity(std.sys.Process.pid().to_i32())
     check(!token.is_empty(),"cannot identify restart supervisor")?
     atomic("$dir/manager",token)?
@@ -76,7 +76,7 @@ priv fn monitor(base: str,dir: str,name: str,cfg: Config,filter: u64,pipe: i32,p
             Kernel.halt(status.to_i32())
         }
         if attempts==0 { close_fd(pipe) }
-        code=wait_for(child)
+        code=watch_attempt(dir,child,probe)
         if !exists("$dir/process") || !retries(p,code,attempts) || exists("$dir/manual-stop") { break }
         if Kernel.now(0)-before>=10 { failures=0 }
         let delay=retry_delay(failures)

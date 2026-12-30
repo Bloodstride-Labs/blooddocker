@@ -26,11 +26,12 @@ priv fn seconds(v: std.json.Value, fallback: u64) -> u64 fails { Problem } {
     n
 }
 
+@derive(std.Json)
 struct Probe {
-    argv: Vec<str>
-    retries: u64
-    interval: u64
-    timeout: u64
+    argv: Vec<str> = []
+    retries: u64 = 3
+    interval: u64 = 1
+    timeout: u64 = 3
 }
 
 priv fn probe_config(spec: std.json.Value) -> Probe fails { Problem } {
@@ -47,7 +48,7 @@ priv fn probe_config(spec: std.json.Value) -> Probe fails { Problem } {
     check(retries>0 && retries<=30,"healthcheck retries must be 1 to 30")?
     let interval=seconds(field(spec,"interval"),1)?
     let timeout=seconds(field(spec,"timeout"),3)?
-    Probe { argv,retries,interval,timeout }
+    validated_probe(Probe { argv,retries,interval,timeout })?
 }
 
 // Stable topological order, validated before creating any containers.
@@ -83,21 +84,22 @@ priv fn service_order(services: std.json.Value) -> Vec<str> fails { Problem } {
 
 // Run the probe in a separate process group so a blocked probe and its
 // ordinary children can be stopped together without stopping the service.
-priv fn check_once(dir: str, probe: Probe) -> bool needs { Kernel, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+priv fn check_once(dir: str, probe: Probe, stamp: str) -> bool needs { Kernel, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
     let pid=Kernel.fork()
     check(pid>=0,"could not fork readiness check")?
     if pid==0 {
         if Kernel.session()<0 { Kernel.halt(125) }
         let sink=Kernel.open(z("/dev/null"),2,0)
         if sink<0 || Kernel.redirect(sink,0)<0 || Kernel.redirect(sink,1)<0 || Kernel.redirect(sink,2)<0 { Kernel.halt(125) }
-        let result=enter(dir,probe.argv,false,0,"") ?? 125
+        let result=enter(dir,probe.argv,false,0,stamp) ?? 125
         Kernel.halt(result.to_i32())
     }
     let state=Vec.filled<i32>(1,0)
-    for _i in 0..(probe.timeout*100) {
+    for i in 0..(probe.timeout*100) {
         let rc=Kernel.wait(pid,mut state,1)
         if rc==pid { return state[0]==0 }
         check(rc==0,"readiness wait failed")?
+        if i%10==0 && (running(dir)==0 || exists("$dir/paused")) { break }
         let _=Kernel.sleep(10000)
     }
     let _=Kernel.signal_group(-pid,9)
@@ -106,7 +108,7 @@ priv fn check_once(dir: str, probe: Probe) -> bool needs { Kernel, std.sys.Fs, s
     false
 }
 
-priv fn wait_service(dir: str, name: str, policy: str, service: std.json.Value) needs { Kernel, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+priv fn wait_service(dir: str, name: str, policy: str, service: std.json.Value) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     if policy=="service_completed_successfully" {
         for _i in 0..1200u64 {
             if exists("$dir/exit") {
@@ -120,12 +122,13 @@ priv fn wait_service(dir: str, name: str, policy: str, service: std.json.Value) 
     check(running(dir)>0,"dependency not running: $name")?
     if policy=="service_started" { return }
     let probe=probe_config(field(service,"healthcheck"))?
-    for i in 0..probe.retries {
-        if i>0 {
-            for _j in 0..(probe.interval*10) { let _=Kernel.sleep(100000) }
-        }
+    // Use the same checks as inspect, even for multiple dependents.
+    for _i in 0..((probe.retries*(probe.interval+probe.timeout+1)+2)*20) {
         if running(dir)==0 { break }
-        if check_once(dir,probe)? && running(dir)>0 { return }
+        let report=health_state(dir)?
+        if report.status=="healthy" { return }
+        if report.status=="unhealthy" { break }
+        let _=Kernel.sleep(50000)
     }
     fail problem("readiness check failed for $name")
 }

@@ -15,9 +15,13 @@ priv fn close_fd(fd: i32) needs { Kernel } { let _=Kernel.close(fd) }
 priv fn wait_for(pid: i32) -> u8 needs { Kernel } {
     let status=Vec.filled<i32>(1,0)
     if Kernel.wait(pid,mut status,0)!=pid { return 125 }
-    let sig=status[0]&127
+    exit_code(status[0])
+}
+
+priv fn exit_code(raw: i32) -> u8 {
+    let sig=raw&127
     if sig!=0 { return (128+sig).to_u8() }
-    ((status[0]>>8)&255).to_u8()
+    ((raw>>8)&255).to_u8()
 }
 
 priv fn identity(pid: i32) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } {
@@ -301,7 +305,9 @@ priv fn start(base: str, name: str, detach: bool, filter: u64) -> u8 needs { Ker
     let fd=live_lock(dir)?
     defer close_fd(fd)
     let policy=if exists("$dir/restart-policy") { parse_restart(read("$dir/restart-policy")?)? } else { Restart { mode:"no" } }
-    if policy.mode!="no" {
+    let probe=health_config(dir)?
+    let monitored=policy.mode!="no" || !probe.argv.is_empty()
+    if monitored {
         check(detach,"managed containers require detached start")?
         if exists("$dir/manual-stop") {
             try { std.sys.Fs.remove("$dir/manual-stop")? } catch { _ => fail problem("cannot clear manual stop") }
@@ -340,14 +346,14 @@ priv fn start(base: str, name: str, detach: bool, filter: u64) -> u8 needs { Ker
             let _=Kernel.redirect(log,2)
         }
         let code=try {
-            if policy.mode!="no" { monitor(base,dir,name,cfg,filter,notice[1],policy)? }
+            if monitored { monitor(base,dir,name,cfg,filter,notice[1],policy,probe)? }
             else { supervise(base,dir,name,cfg,filter,notice[1])? }
         } catch {
             Problem { message } => { std.sys.Stdio.eprintln("blooddocker: $message"); 125u8 }
         }
         lifecycle(dir,"exit","$code") ?? ()
         close_fd(fd)
-        if detach && policy.mode=="no" { close_fd(notice[1]) }
+        if detach && !monitored { close_fd(notice[1]) }
         Kernel.halt(code.to_i32())
     }
     if !detach { return wait_for(supervisor) }
