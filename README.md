@@ -10,7 +10,7 @@
   <a href="https://github.com/Bloodstride-Labs/blooddocker/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-b2142a" alt="MIT"></a>
 </p>
 
-**Experimental 0.5.5 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
+**Experimental 0.5.6 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
 
 [Rootless](#rootless-mode) · [Desktop](#desktop) · [Timings](benchmarks/README.md) · [Build](#build) · [Try it offline](#try-it-offline) · [Run a web service](#run-a-web-service) · [Use the Docker CLI](#use-the-docker-cli) · [Compatibility](#compatibility) · [Contribute](CONTRIBUTING.md)
 
@@ -22,7 +22,7 @@ Download `blooddocker-linux-amd64` from a successful [main branch build](https:/
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./blooddocker_0.5.5_amd64.deb
+sudo apt install ./blooddocker_0.5.6_amd64.deb
 blooddocker version
 sudo blooddocker bootstrap
 sudo blooddocker run --rm busybox echo hello
@@ -95,6 +95,12 @@ To exercise an offline upgrade, rollback and re-upgrade with a fresh throwaway s
 
 Version 0.5.2 waits for supervisor cleanup before a managed stop returns, including during restart backoff. With older versions, run `blooddocker wait NAME` after stopping a managed service before inspecting the exit code or switching binaries.
 
+## Concurrent volume operations
+
+Version 0.5.6 takes a shared lock on each named volume while publishing a container and an exclusive lock before checking references and deleting that volume. A conflicting operation can report `volume busy`. Wait for the creator to finish and inspect references before retrying deletion. The locks are per directory, and unrelated volumes remain available. Use a private local filesystem with Linux flock support. Stop older engine processes before switching versions. All processes that modify the store must use the same locking rules. External filesystem operations do not honor advisory locks.
+
+[The publication test](tests/volume_race.py) delays the final rename, checks the named-volume receipt and verifies removal of an unrelated volume. Run it in a disposable VM with strace installed.
+
 ## Control connections and full stores
 
 Version 0.5.3 limits stalled API sends and receives to five seconds per socket operation. An attach disconnect leaves the service running. A disconnected wait on a retained container releases its worker. An auto-remove waiter stays responsible for cleanup. A slow log reader may receive only part of a stream. Use a new logs request to read it again.
@@ -159,7 +165,7 @@ The exec difference was small and the older Blooddocker release had a lower exec
 Install the optional GTK 3 package alongside the CLI in a disposable Ubuntu graphical VM or Ubuntu WSL2 with WSLg. Start the desktop as your ordinary login. A terminal asks sudo for a short-lived authorization to run engine commands. The GUI uses the default local store. The package does not create a VM, start a background service or change Docker contexts.
 
 ~~~sh
-sudo apt install ./blooddocker_0.5.5_amd64.deb ./blooddocker-desktop_0.5.5_amd64.deb
+sudo apt install ./blooddocker_0.5.6_amd64.deb ./blooddocker-desktop_0.5.6_amd64.deb
 blooddocker-desktop
 ~~~
 

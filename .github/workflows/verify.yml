@@ -22,7 +22,7 @@ jobs:
       - name: Install Linux tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends python3-docker clang lld libseccomp-dev busybox-static iproute2 umoci libarchive-tools jq yq skopeo apache2-utils slirp4netns libgtk-3-dev uidmap cpio qemu-system-x86 xvfb xauth x11-utils fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends python3-docker strace clang lld libseccomp-dev busybox-static iproute2 umoci libarchive-tools jq yq skopeo apache2-utils slirp4netns libgtk-3-dev uidmap cpio qemu-system-x86 xvfb xauth x11-utils fonts-dejavu-core
           docker --version
           test -x /usr/bin/yq
       - name: Verify compiler
@@ -41,6 +41,8 @@ jobs:
         run: sudo timeout -k 10 180 /usr/bin/python3 tests/client_matrix.py "$PWD/out/blooddocker"
       - name: Verify immediate inspection and reuse after kill
         run: sudo timeout -k 10 180 /usr/bin/python3 tests/kill_reuse.py "$PWD/out/blooddocker"
+      - name: Verify volume deletion during container publication
+        run: sudo timeout -k 5 60 /usr/bin/python3 tests/volume_race.py "$PWD/out/blooddocker"
       - name: Stress concurrent startup, output and removal
         run: sudo timeout -k 10 180 python3 tests/concurrency.py "$PWD/out/blooddocker"
       - name: Reject incomplete metadata on a full private filesystem
