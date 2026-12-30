@@ -39,12 +39,15 @@ jobs:
         run: sudo timeout -k 10 180 bash tests/linux.sh "$PWD/out/blooddocker"
       - name: Stress concurrent startup, output and removal
         run: sudo timeout -k 10 180 python3 tests/concurrency.py "$PWD/out/blooddocker"
+      - name: Reject incomplete metadata on a full private filesystem
+        run: sudo timeout -k 5 60 bash tests/exhaustion.sh "$PWD/out/blooddocker"
       - name: Verify context exclusions and direct COPY failures
         run: sudo timeout -k 10 90 bash tests/context.sh "$PWD/out/blooddocker"
       - name: Check retry budgets, manual stops and daemon recovery
         run: sudo timeout -k 10 120 bash tests/restart.sh "$PWD/out/blooddocker"
       - name: Verify API worker recovery and stale execution rejection
         run: |
+          sudo timeout -k 10 90 python3 tests/disconnect.py "$PWD/out/blooddocker"
           sudo timeout -k 10 90 python3 tests/workers.py "$PWD/out/blooddocker"
           sudo timeout -k 10 90 python3 tests/staged_start.py "$PWD/out/blooddocker"
           sudo timeout -k 10 60 python3 tests/history.py "$PWD/out/blooddocker"

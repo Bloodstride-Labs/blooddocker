@@ -1,7 +1,7 @@
 namespace blooddocker
 
 priv fn help() needs { Kernel, std.sys.Stdio, std.sys.ProcSys } {
-    say("blooddocker 0.5.2  |  Linux container engine")
+    say("blooddocker 0.5.3  |  Linux container engine")
     say("  rootless COMMAND | rootless shell   use mapped subordinate IDs")
     say("  bootstrap [IMAGE]                  make a local BusyBox image")
     say("  pull IMAGE[:TAG]                   fetch a public Docker Hub image")
@@ -25,7 +25,7 @@ priv fn help() needs { Kernel, std.sys.Stdio, std.sys.ProcSys } {
     say("  serve                              listen on a local Unix socket")
 }
 
-priv fn prepare(base: str, name: str, cfg: Config, transient: bool, restart: str, probe: Probe) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+priv fn prepare(base: str, name: str, cfg: Config, transient: bool, restart: str, probe: Probe, auto_remove: bool) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     let dir=container(base,name)?
     check(name.len()<=63,"container name too long")?
     check(!cfg.entry.is_empty() || !cfg.cmd.is_empty(),"image requires a command")?
@@ -73,6 +73,7 @@ priv fn prepare(base: str, name: str, cfg: Config, transient: bool, restart: str
         write("$tmp/probe",std.json.encode(validated_probe(probe)?))?
     }
     if policy.mode!="no" || !probe.argv.is_empty() { write("$tmp/restart-policy",restart)? }
+    if auto_remove { temporary("$tmp/auto","1")? }
     let lookup="$base/by-id/$unique"
     temporary(lookup,name)?
     errdefer { std.sys.Fs.remove(lookup) ?? () }
@@ -180,7 +181,7 @@ priv fn options(base: str, args: Vec<str>, now: bool) -> u8 needs { Kernel, std.
     for value in env { set_env(mut cfg,value)? }
     cfg.image=tag.clone()
     cfg.cmd=if at+1<args.len() || entry { rest(args,at+1) } else { defaults.cmd.clone() }
-    prepare(base,name,cfg,clean_up,restart,probe)?
+    prepare(base,name,cfg,clean_up,restart,probe,false)?
     if !now { say(name);return 0 }
     let code=start(base,name,detach,0)?
     if detach { say(name) }
@@ -226,7 +227,7 @@ priv fn volume(base: str,args: Vec<str>) needs { Kernel, std.sys.Fs, std.sys.Std
 
 priv fn dispatch(args: Vec<str>) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Problem } {
     if args.len()==0 || args[0]=="help" || args[0]=="--help" { help(); return 0 }
-    if args[0]=="version" || args[0]=="--version" { say("blooddocker 0.5.2"); return 0 }
+    if args[0]=="version" || args[0]=="--version" { say("blooddocker 0.5.3"); return 0 }
     let base=setup()?
     let cmd=args[0]
     if cmd=="login" || cmd=="logout" || cmd=="push" || cmd=="fetch" {

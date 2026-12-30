@@ -18,6 +18,7 @@ extern service Kernel {
     fn rmdir(@ptr path: [u8]) -> i32 = "rmdir"
     fn fcd(fd: i32) -> i32 = "fchdir"
     fn read_fd(fd: i32, @ptr mut buffer: [u8], size: u64) -> i64 = "read"
+    fn unlink(@ptr path: [u8]) -> i32 = "unlink"
     fn write_fd(fd: i32, @ptr buffer: [u8], size: u64) -> i64 = "write"
     fn pipe(@ptr mut fds: [i32], flags: i32) -> i32 = "pipe2"
     fn sc_init(action: u32) -> u64 = "seccomp_init"
@@ -236,7 +237,12 @@ priv fn temporary(path: str, data: str) needs { Kernel } fails { Problem } {
     check(fd>=0,"cannot create temporary record")?
     let ok=output(fd,std.bytes.of_str(data))
     let rc=Kernel.close(fd)
-    check(ok && rc==0,"cannot write temporary record")?
+    if !ok || rc!=0 {
+        // The exclusive open above created this name. A short write,
+        // ENOSPC or failed close must not publish a partial lookup.
+        let _=Kernel.unlink(z(path))
+        fail problem("cannot write temporary record")
+    }
 }
 
 priv fn lifecycle(dir: str, file: str, data: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
@@ -249,6 +255,7 @@ priv fn lifecycle(dir: str, file: str, data: str) needs { Kernel, std.sys.Proces
 
 priv fn atomic(path: str, data: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     let tmp="$path.tmp-${std.sys.Process.pid()}"
+    errdefer { let _=Kernel.unlink(z(tmp)) }
     write(tmp,data)?
     move_to(tmp,path)?
 }
