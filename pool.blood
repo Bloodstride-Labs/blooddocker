@@ -1,0 +1,81 @@
+namespace blooddocker
+
+// Workers block in accept rather than being created on the request path.
+// Each pipe reports busy / idle and is closed automatically on worker exit.
+@derive(Copy)
+struct Worker { channel: i32, busy: bool }
+
+priv fn worker(base: str, fd: i32, filter: u64, report: i32, reserve: bool) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } {
+    let _=Kernel.ignore(17,0)
+    let state=Vec.filled<i32>(1,0)
+    let served=0u64
+    let idle=0u64
+    while served<256 {
+        while Kernel.wait(-1,mut state,1)>0 { }
+        let peer=Kernel.accept(fd,0,0,0x80000)
+        if peer<0 {
+            idle+=1
+            if idle>=2 && !reserve { break }
+            continue
+        }
+        idle=0
+        if Kernel.write_fd(report,b"+",1)!=1 { Kernel.halt(1) }
+        connection(base,peer,filter)
+        close_fd(peer)
+        if Kernel.write_fd(report,b"-",1)!=1 { Kernel.halt(1) }
+        served+=1
+    }
+}
+
+priv fn run_pool(base: str, fd: i32, lock: i32, filter: u64) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Problem } {
+    let parent=std.sys.Process.pid().to_i32()
+    let _=Kernel.ignore(17,1)
+    let timeout: Vec<i32> = [1,0,0,0]
+    check(Kernel.set_option(fd,1,20,timeout,16)==0,"cannot set accept timeout")?
+    let workers=Vec.new<Worker>()
+    let buf=Vec.filled<u8>(64,0)
+    loop {
+        let available=0u64
+        for w in workers { if !w.busy { available+=1 } }
+        while (workers.len()<6 || available<2) && workers.len()<128 {
+            let pair=Vec.filled<i32>(2,0)
+            check(Kernel.pipe(mut pair,0x80000)==0,"cannot open worker channel")?
+            let pid=Kernel.fork()
+            if pid==0 {
+                if Kernel.prctl(1,15,0,0,0)!=0 || Kernel.parent()!=parent { Kernel.halt(1) }
+                close_fd(lock)
+                close_fd(pair[0])
+                for w in workers { close_fd(w.channel) }
+                worker(base,fd,filter,pair[1],workers.len()<6)
+                Kernel.halt(0)
+            }
+            close_fd(pair[1])
+            if pid<0 {
+                close_fd(pair[0])
+                check(!workers.is_empty(),"cannot create API worker")?
+                let _=Kernel.sleep(20000)
+                break
+            }
+            workers.push(Worker { channel:pair[0],busy:false })
+            available+=1
+        }
+        let watch=Vec.new<i32>()
+        for w in workers { watch.push(w.channel);watch.push(1) }
+        let rc=Kernel.poll(mut watch,workers.len(),1000)
+        if rc<=0 { continue }
+        let next=Vec.new<Worker>()
+        for i in 0..workers.len() {
+            let flags=watch[2*i+1]>>16
+            let chan=workers[i].channel
+            let busy=workers[i].busy
+            if (flags&56)!=0 { close_fd(chan);continue }
+            if (flags&1)!=0 {
+                let got=Kernel.read_fd(chan,mut buf,64)
+                if got<=0 { close_fd(chan);continue }
+                busy=buf[got.to_u64()-1]==43
+            }
+            next.push(Worker { channel:chan,busy })
+        }
+        workers=move next
+    }
+}

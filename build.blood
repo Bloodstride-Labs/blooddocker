@@ -170,7 +170,7 @@ priv fn build_image(base: str, request: BuildRequest) needs { Kernel, std.sys.Pr
             let child=Kernel.fork()
             check(child>=0,"build fork failed")?
             if child==0 {
-                let status=try { supervise(base,dir,"build",temp)? } catch { Problem { message } => { std.sys.Stdio.eprintln(message);125u8 } }
+                let status=try { supervise(base,dir,"build",temp,0,-1)? } catch { Problem { message } => { std.sys.Stdio.eprintln(message);125u8 } }
                 Kernel.halt(status.to_i32())
             }
             check(wait_for(child)==0,"RUN failed")?

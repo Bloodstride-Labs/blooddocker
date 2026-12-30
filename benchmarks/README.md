@@ -1,8 +1,55 @@
-# CLI timings on WSL2
+# Same-client measurements on WSL2
+
+The Docker 29.1.3 client issued each command against three local Unix sockets. The data covers a release build of Blooddocker 0.2.2, the previous 0.2.1 CI binary and Kiri 0.3.0 (reporting its compatible server version 27.5.1). Times include the client process and its round trips. Lower values are faster.
+
+## Results
+
+Cells show **median / p95 in milliseconds** across 303 measured operations per engine and workload. The percentage compares the two pooled medians.
+
+| Workload | Blooddocker 0.2.2 | Kiri 0.3.0 | Blooddocker 0.2.1 | Lower median than Kiri |
+| --- | ---: | ---: | ---: | ---: |
+| Run true | 47.14 / 57.02 | 49.49 / 63.13 | 50.23 / 69.84 | 4.75% |
+| Write 1 MiB | 50.87 / 63.28 | 53.07 / 68.91 | 56.69 / 77.75 | 4.13% |
+| Exec echo | 28.24 / 39.70 | 29.29 / 40.61 | 30.26 / 41.25 | 3.60% |
+
+[Round 1](supervised-022-1.json) · [Round 2](supervised-022-2.json) · [Round 3](supervised-022-3.json)
+
+Each of the three 101-sample rounds had lower medians for Blooddocker on all three jobs. Individual commands varied. In paired rounds, Blooddocker was faster in 214 of 303 launches, 206 writes and 181 execs. The exec difference was small and some individual p95 comparisons favored Kiri. These results describe this shared machine and image. They do not establish a universal speed advantage.
+
+## What changed
+
+- The API starts six workers and adds capacity on demand. Each worker recycles after 256 connections. Detached workloads stay supervised when an API worker is replaced.
+- The supervisor notifies the caller through a pipe after execve succeeds. Each command is bound to the original container and process identity.
+- For retained API containers, the supervisor can launch a command using its existing namespace membership. Overlapping commands and containers without a local control socket use a pidfd to join the requested namespaces in one operation. Both paths enter the workload root, apply the configured UID and resource controls, drop capabilities and load the seccomp policy.
+- Before the supervisor change, a development build measured 28.48 ms for exec versus 28.51 ms for Kiri across three rounds. Kiri won more individual exec pairs. Those samples are separate from the final result.
+
+Earlier development build · [Round 1](shared-022-1.json) · [Round 2](shared-022-2.json) · [Round 3](shared-022-3.json)
+
+## Repeat the comparison
+
+Use disposable local stores. The test creates a unique BusyBox image from the same archive on every endpoint, removes it at the end and never changes the default Docker context. Choose the Kiri Unix socket explicitly. The runner used a 13th Gen Intel Core i5-13420H under WSL2, Linux 6.18.33.2, Ubuntu 24.04 userspace and four available logical CPUs. No per-engine CPU pinning was applied. Background scheduling and the engines' existing state vary.
+
+~~~sh
+for i in 1 2 3
+do
+  sudo python3 benchmarks/paired.py --engine "$PWD/out/blooddocker" \
+    --baseline /path/to/blooddocker-0.2.1 --kiri /run/kiri/docker.sock \
+    --samples 101 --out "local-$i.json"
+done
+~~~
+
+The unmodified workload loop in [compare.py](compare.py) warms up three times per job and randomizes engine order within each measured round using a fixed seed. The harness checks exit status and stdout. Each raw report includes binary SHA-256 values. Use all three runs when calculating the median and nearest-rank p95.
+
+- Run true creates a container with --rm --network none, runs /bin/true and waits for removal.
+- Write 1 MiB creates an equivalent container, writes 16 blocks of 65,536 bytes to its temporary filesystem and checks the byte count. The write is not a durable storage benchmark.
+- Exec echo runs /bin/echo in an already-running container. The initial sleep process is created before timing and cleaned up at the end.
+
+## Previous 0.2.1 comparisons with Docker Engine and Podman
+
 
 Each cell shows **median / p95 in milliseconds**, lower is faster. The two tables answer different questions. All 31 measured samples and version strings are included. Results describe this host and these commands only.
 
-## How long does each tool take from the terminal?
+### How long does each tool take from the terminal?
 
 Blooddocker and Podman used their own CLIs. Docker Engine and Kiri used Docker CLI 29.1.3 with different explicit Unix sockets. The baseline is the earlier Blooddocker 0.1.0 build at 4e9ec66.
 
@@ -16,7 +63,7 @@ Blooddocker and Podman used their own CLIs. Docker Engine and Kiri used Docker C
 
 [Raw samples](v021.json). The native Blooddocker workflow had the lowest median for all three workloads in this run. Its process startup time includes less client work than a Docker CLI invocation.
 
-## What happens when every engine uses the same client?
+### What happens when every engine uses the same client?
 
 Docker CLI 29.1.3 ran the timed operations for all four engines. Podman used its Docker compatibility service. Blooddocker used its serve command.
 
@@ -31,7 +78,7 @@ Docker CLI 29.1.3 ran the timed operations for all four engines. Podman used its
 
 [Earlier 0.2.0 native samples](wsl2.json) · [Earlier 0.2.0 shared-client samples](shared-wsl2.json)
 
-## Reproduce
+### Reproduce
 
 The timed binary corresponds to the container execution code at 0bdefa4, before adding the optional private transfer commands. The run used Ubuntu 24.04 userspace under WSL2, Linux 6.18.33.2, Docker Engine 29.1.3 with overlay2, Podman 4.9.3 with crun and overlay, and Kiri 0.3.0 reporting API 1.47. Docker Engine used a dedicated data root without a bridge. The WSL kernel and storage were shared. The local engines and Kiri had separate data stores and different existing state. No CPU pinning or dedicated physical host was used.
 

@@ -90,7 +90,7 @@ priv fn check_once(dir: str, probe: Probe) -> bool needs { Kernel, std.sys.Fs, s
         if Kernel.session()<0 { Kernel.halt(125) }
         let sink=Kernel.open(z("/dev/null"),2,0)
         if sink<0 || Kernel.redirect(sink,0)<0 || Kernel.redirect(sink,1)<0 || Kernel.redirect(sink,2)<0 { Kernel.halt(125) }
-        let result=enter(dir,probe.argv) ?? 125
+        let result=enter(dir,probe.argv,false,0,"") ?? 125
         Kernel.halt(result.to_i32())
     }
     let state=Vec.filled<i32>(1,0)

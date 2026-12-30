@@ -1,0 +1,113 @@
+namespace blooddocker
+
+// A retained container already has a supervisor in the correct mount,
+// network, IPC and UTS namespaces. Children of that supervisor start in
+// the container PID namespace. Reuse it for one exec at a time. Additional
+// simultaneous calls take the checked pidfd path in runtime.blood.
+priv fn local_address(path: str) -> Vec<u8> {
+    let address=Vec.filled<u8>(110,0)
+    address[0]=1
+    for i in 0..path.len() { address[i+2]=path.byte(i) }
+    address
+}
+
+priv fn listen_exec(dir: str) -> i32 needs { Kernel, std.sys.Fs, std.sys.ProcSys } {
+    let path="$dir/command.sock"
+    if path.len()>106 { return -1 }
+    let fd=Kernel.socket(1,0x80001,0)
+    if fd<0 { return -1 }
+    if exists(path) { std.sys.Fs.remove(path) ?? () }
+    if Kernel.bind(fd,local_address(path),110)!=0 || Kernel.listen(fd,1)!=0 {
+        close_fd(fd)
+        return -1
+    }
+    fd
+}
+
+priv fn via_supervisor(dir: str, key: str) -> i32 needs { Kernel } {
+    let path="$dir/command.sock"
+    if path.len()>106 { return -1 }
+    let fd=Kernel.socket(1,0x80001,0)
+    if fd<0 { return -1 }
+    if Kernel.connect(fd,local_address(path),110)!=0 || !output(fd,std.bytes.of_str(key)) {
+        close_fd(fd)
+        return -1
+    }
+    fd
+}
+
+priv fn forward_output(fd: i32, source: i32) needs { Kernel } {
+    let head="HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n"
+    if !output(fd,std.bytes.of_str(head)) { return }
+    let buf=Vec.filled<u8>(32768,0)
+    loop {
+        let got=Kernel.read_fd(source,mut buf,32768)
+        if got<=0 { break }
+        let size=got.to_u32()
+        let frame: Vec<u8>=[1,0,0,0,0,0,(size>>8).to_u8(),(size&255).to_u8()]
+        if !output(fd,frame) || !output(fd,buf[0..got.to_u64()]) { break }
+    }
+}
+
+struct Session {
+    base: str
+    dir: str
+    id: str
+    stamp: str
+    main_pid: i32
+    filter: u64
+}
+
+priv fn local_job(session: Session, conn: i32, cfg: Config) needs { Kernel, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    // The socket lives outside the chroot. Accept only an opaque handle,
+    // never an argv or a host path supplied by the connecting peer.
+    let timeout: Vec<i32> = [1,0,0,0]
+    check(Kernel.set_option(conn,1,20,timeout,16)==0,"command timeout failed")?
+    let data=Vec.filled<u8>(64,0)
+    let pos=0u64
+    while pos<64 {
+        let n=Kernel.read_fd(conn,mut data[pos..64],64-pos)
+        check(n>0,"incomplete execution key")?
+        pos+=n.to_u64()
+    }
+    let key=try { std.text.from_utf8(data)? } catch { _ => fail problem("invalid execution key") }
+    check(valid(key) && key.starts_with(session.id[0..32]),"foreign execution key")?
+    let root="${session.base}/tmp/exec-${key[0..32]}/$key"
+    let payload=read(root)?
+    let job=try { std.json.decode<Execution>(payload)? } catch { _ => fail problem("invalid execution record") }
+    let pid=session.main_pid
+    check(job.id==session.id && job.stamp==session.stamp && identity(pid)==session.stamp && !exists("$root.status"),"stale execution request")?
+    let child=Kernel.fork()
+    check(child>=0,"cannot fork supervised command")?
+    if child==0 {
+        if Kernel.redirect(conn,1)!=1 || Kernel.redirect(conn,2)!=2 { Kernel.halt(125) }
+        if cfg.memory>0 || cfg.pids>0 || cfg.cpu_quota>0 {
+            if !join_group(pid) { child_fail("cannot join resource group") }
+        }
+        if Kernel.cd(z("${session.dir}/rootfs"))!=0 || Kernel.root(z("."))!=0 { child_fail("cannot enter root") }
+        try { launch(cfg,job.args,session.filter)? } catch { Problem { message } => child_fail(message) }
+        Kernel.halt(125)
+    }
+    let code=wait_for(child)
+    temporary("$root.pending","$code")?
+    move_to("$root.pending","$root.status")?
+}
+
+priv fn reap_service(session: Session, listener: i32, cfg: Config) -> u8 needs { Kernel, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } {
+    let watch=Kernel.pidfd(session.main_pid,0)
+    if watch<0 { close_fd(listener);return wait_for(session.main_pid) }
+    defer close_fd(watch)
+    defer close_fd(listener)
+    let fds: Vec<i32> = [watch,1,listener,1]
+    loop {
+        let n=Kernel.poll(mut fds,2,-1)
+        if n<0 || (fds[1]>>16)!=0 { break }
+        if (fds[3]>>16)&1!=0 {
+            let conn=Kernel.accept(listener,0,0,0x80000)
+            if conn<0 { break }
+            local_job(session,conn,cfg) ?? ()
+            close_fd(conn)
+        }
+    }
+    wait_for(session.main_pid)
+}

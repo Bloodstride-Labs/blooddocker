@@ -21,3 +21,7 @@ A push publishes the entire image filesystem and its metadata as a single layer.
 ## Reporting
 
 For a suspected security problem, contact the maintainer privately using the contact method on [Harshit Gupta's GitHub profile](https://github.com/harshitgupta31415). Include the commit, Linux kernel version, Blood version, expected behavior and a minimal synthetic reproduction. Do not attach credentials, private images or confidential logs to public issues.
+
+## Command execution
+
+The local API uses up to 128 workers. Each control connection has a receive timeout. A retained API workload can have a second Unix socket in its private host-side container directory. This socket receives opaque execution IDs, never shell strings or host paths. Keep the entire state directory private. A live command uses the same mount tree, numeric user, privilege restrictions and cgroup membership as the workload. The main process may outlive the API. Stop workloads explicitly before removing or upgrading the engine.

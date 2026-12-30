@@ -109,7 +109,7 @@ priv fn new_id() -> str needs { Kernel } fails { Problem } {
 
 priv fn resolve(base: str, key: str) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     let path=container(base,key)?
-    if exists("$path/config.json") { return key.clone() }
+    if key.len()<=63 && exists("$path/config.json") { return key.clone() }
     // A full ID can be looked up without scanning other lifecycles.
     // Verify against the authoritative record after every index lookup.
     if key.len()==64 {
@@ -137,8 +137,8 @@ priv fn record(base: str, name: str, detail: bool) -> str needs { Kernel, std.sy
     let dir=container(base,name)?
     let cfg=load("$dir/config.json")?
     let id=resource_id(dir)?
-    let state=status(dir)
     let pid=running(dir)
+    let state=state_for(dir,pid)
     let image=std.json.encode(cfg.image)
     let code=std.text.parse_u64(std.sys.Fs.read_text("$dir/exit") ?? "") ?? 0
     let cmd=std.json.encode(cfg.cmd)
@@ -179,13 +179,12 @@ priv fn image_record(path: str) -> str needs { Kernel, std.sys.Fs, std.sys.ProcS
     "{\"Created\":$created,\"Size\":$size,\"VirtualSize\":$size,\"Id\":\"sha256:$id\",\"RepoTags\":[\"$tag\"],\"RepoDigests\":[],\"Os\":\"linux\",\"Architecture\":\"amd64\",\"Config\":{\"Cmd\":$cmd,\"Entrypoint\":$entry,\"Env\":$env,\"Labels\":{}}}"
 }
 
-priv fn api_create(base: str, request: Request) -> str needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
-    let doc=json(request.body)?
+priv fn api_create(base: str, request: Request, doc: std.json.Value) -> str needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     let tag=string(doc,"Image")
     let path=image_path(base,tag)?
     let cfg=load("$path/config.json")?
     let name=query(request,"name")
-    if name.is_empty() { name="bd-${std.sys.Process.pid()}" }
+    if name.is_empty() { let nonce=new_id()?;name="bd-${nonce[0..16]}" }
     let host=field(doc,"HostConfig")
     check(!(field(host,"Privileged").as_bool() ?? false),"privileged mode unsupported")?
     check(field(host,"CapAdd").len()==0 && field(host,"Devices").len()==0 && field(host,"Mounts").len()==0,"unsupported host access options")?
@@ -269,10 +268,10 @@ priv fn send_logs(fd: i32, dir: str, upgrade: bool, tail: str) needs { Kernel, s
     }
 }
 
-priv fn handle(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Problem } {
+priv fn handle(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Problem } {
     let path=req.path
     if path=="/volumes" || path.starts_with("/volumes/") { visit_volumes(base,fd,req)?;return }
-    if path.starts_with("/exec/") { exec_api(base,fd,req)?;return }
+    if path.starts_with("/exec/") { exec_api(base,fd,req,filter)?;return }
     let get=req.method=="GET"
     let post=req.method=="POST"
     let delete=req.method=="DELETE"
@@ -282,7 +281,7 @@ priv fn handle(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Process
         return
     }
     if get && path=="/version" {
-        reply(fd,"{\"Version\":\"0.2.1\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.44\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"Platform\":{\"Name\":\"Blooddocker\"}}")
+        reply(fd,"{\"Version\":\"0.2.2\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.44\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"Platform\":{\"Name\":\"Blooddocker\"}}")
         return
     }
     if get && path=="/info" {
@@ -291,7 +290,7 @@ priv fn handle(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Process
         for n in names { if running("$base/containers/$n")>0 { mut_count+=1 } }
         let total=names.len()
         let images=directories("$base/images")?.len()
-        reply(fd,"{\"Name\":\"blooddocker\",\"ServerVersion\":\"0.2.1\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"Containers\":$total,\"ContainersRunning\":$mut_count,\"Images\":$images,\"Driver\":\"copy\",\"DockerRootDir\":${std.json.encode(base)}}")
+        reply(fd,"{\"Name\":\"blooddocker\",\"ServerVersion\":\"0.2.2\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"Containers\":$total,\"ContainersRunning\":$mut_count,\"Images\":$images,\"Driver\":\"copy\",\"DockerRootDir\":${std.json.encode(base)}}")
         return
     }
     if get && (path=="/containers/json" || path=="/images/json") {
@@ -321,10 +320,11 @@ priv fn handle(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Process
         return
     }
     if post && path=="/containers/create" {
-        let image=string(json(req.body)?,"Image")
+        let obj=json(req.body)?
+        let image=string(obj,"Image")
         let source=image_dir(base,image)?
         if !exists("$source/config.json") { error_reply(fd,404,"No such image: $image");return }
-        let id=api_create(base,req)?
+        let id=api_create(base,req,obj)?
         respond(fd,201,"application/json","{\"Id\":\"$id\",\"Warnings\":[]}")
         return
     }
@@ -371,9 +371,9 @@ priv fn handle(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Process
             return
         }
         if post && (op=="pause"||op=="unpause") { let _=dispatch([op.clone(),name.clone()])? }
-        else if post && op=="start" { let _=start(base,name,true)? }
+        else if post && op=="start" { let _=start(base,name,true,filter)? }
         else if post && op=="stop" { terminate(dir,3)? }
-        else if post && op=="restart" { terminate(dir,3)?;let _=start(base,name,true)? }
+        else if post && op=="restart" { terminate(dir,3)?;let _=start(base,name,true,filter)? }
         else if post && op=="kill" { send(dir,9)? }
         else if delete && parts.len()==3 {
             let force=query(req,"force")
@@ -400,36 +400,27 @@ priv fn serve(base: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.St
     if exists(path) { std.sys.Fs.remove(path) ?? () }
     check(Kernel.bind(fd,addr,110)==0 && Kernel.listen(fd,64)==0,"cannot bind Unix socket")?
     say("Listening on unix://$path")
-    let _=Kernel.ignore(17,1)
-    loop {
-        let peer=Kernel.accept(fd,0,0,0x80000)
-        if peer<0 { break }
-        let pid=Kernel.fork()
-        if pid==0 {
-            close_fd(fd)
-            close_fd(lock)
-            let _=Kernel.ignore(17,0)
-            // Five-second receive timeout covers idle clients and partial headers.
-            let timeout: Vec<i32> = [5,0,0,0]
-            if Kernel.set_option(peer,1,20,timeout,16)!=0 { Kernel.halt(125) }
-            for _i in 0..64u64 {
-                let queued: Vec<i32> = [peer,1]
-                if Kernel.poll(mut queued,1,5000)<=0 || (queued[1]>>16)&1==0 { break }
-                let req=try { receive(peer)? } catch { Problem { message } => {
-                    error_reply(peer,400,message)
-                    break
-                } }
-                try { handle(base,peer,req)? } catch {
-                    Problem { message } => { error_reply(peer,400,message);break }
-                }
-                if !req.keep || req.path.ends_with("/attach") || req.path.ends_with("/wait") || req.path.ends_with("/logs") || req.path.starts_with("/exec/") && req.path.ends_with("/start") { break }
-            }
-            close_fd(peer)
-            Kernel.halt(0)
+    let filter=policy()?
+    defer Kernel.sc_release(filter)
+    run_pool(base,fd,lock,filter)?
+}
+
+priv fn connection(base: str, peer: i32, filter: u64) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } {
+    // Five-second receive timeout covers idle clients and partial headers.
+    let timeout: Vec<i32> = [5,0,0,0]
+    if Kernel.set_option(peer,1,20,timeout,16)!=0 { Kernel.halt(125) }
+    for _i in 0..64u64 {
+        let req=try { receive(peer)? } catch { Problem { message } => {
+            if message!="incomplete headers" { error_reply(peer,400,message) }
+            break
+        } }
+        try { handle(base,peer,req,filter)? } catch {
+            Problem { message } => { error_reply(peer,400,message);break }
         }
-        close_fd(peer)
+        if !req.keep || req.path.ends_with("/attach") || req.path.ends_with("/wait") || req.path.ends_with("/logs") || req.path.starts_with("/exec/") && req.path.ends_with("/start") { break }
     }
 }
+
 priv fn volume_record(base: str, name: str) -> str fails { Problem } {
     let id=checked(name)?
     let path=std.json.encode("$base/volumes/$id")
@@ -464,6 +455,14 @@ priv fn visit_volumes(base: str, fd: i32, req: Request) needs { Kernel, std.sys.
     respond(fd,204,"text/plain","")
 }
 
+@derive(std.Json)
+struct Execution {
+    name: str
+    id: str
+    stamp: str
+    args: Vec<str>
+}
+
 priv fn exec_create(base: str, fd: i32, req: Request, name: str) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     let dir=container(base,name)?
     let pid=running(dir)
@@ -479,36 +478,53 @@ priv fn exec_create(base: str, fd: i32, req: Request, name: str) needs { Kernel,
     if !exists(group) { fresh(group) ?? () }
     let nonce=new_id()?
     let key="$prefix${nonce[0..32]}"
-    let root="$group/$key"
-    fresh(root)?
-    errdefer discard(root)
-    temporary("$root/container",name)?
-    temporary("$root/stamp",identity(pid))?
-    temporary("$root/args",std.json.encode(args))?
+    // The opaque random key is published only after a completed write.
+    // Lock the same immutable request inode when starting the command.
+    let job=Execution { name:name.clone(),id:id.clone(),stamp:identity(pid),args }
+    check(!job.stamp.is_empty(),"process already exited")?
+    temporary("$group/$key",std.json.encode(job))?
     respond(fd,201,"application/json","{\"Id\":\"$key\"}")
 }
 
-priv fn exec_api(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+priv fn exec_api(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
     let parts=req.path.split("/")
     check(parts.len()==4 && parts[2].len()==64,"invalid exec request")?
     let key=checked(parts[2])?
     let root="$base/tmp/exec-${key[0..32]}/$key"
-    let name=read("$root/container")?
-    let dir=container(base,name)?
+    let payload=read(root)?
+    let job=try { std.json.decode<Execution>(payload)? } catch { _ => fail problem("invalid execution request") }
+    let dir=container(base,job.name)?
+    check(resource_id(dir)?==job.id,"container replaced")?
     if req.method=="GET" && parts[3]=="json" {
-        let live= !exists("$root/exit")
-        let status=number(std.sys.Fs.read_text("$root/exit") ?? "0")?
-        let id=resource_id(dir)?
+        let result=std.sys.Fs.read_text("$root.status") ?? ""
+        let live=result.is_empty()
+        let status=if live { 0u64 } else { number(result)? }
+        let id=job.id
         reply(fd,"{\"ID\":\"$key\",\"ContainerID\":\"$id\",\"ExitCode\":$status,\"Running\":$live,\"ProcessConfig\":{}}")
         return
     }
     check(req.method=="POST" && parts[3]=="start","unsupported exec action")?
     let options=json(req.body)?
     check(!(field(options,"Detach").as_bool() ?? false) && !(field(options,"Tty").as_bool() ?? false),"use plain docker exec")?
-    let lock=lock_path("$root/lock")?
+    let lock=Kernel.open(z(root),0x80000,0)
+    check(lock>=0,"unknown execution request")?
     defer close_fd(lock)
-    check(!exists("$root/exit") && running(dir)>0 && read("$root/stamp")?==identity(running(dir)),"stale exec")?
-    let args=strings(json(read("$root/args")?)?)?
+    check(Kernel.lock(lock,6)==0 && !exists("$root.status") && read("$dir/process")?==job.stamp,"stale exec")?
+    if exists("$dir/command.sock") {
+        let gate=Kernel.open(z("$dir/command.lock"),0x80042,384)
+        if gate>=0 {
+            defer close_fd(gate)
+            if Kernel.lock(gate,6)==0 {
+                let peer=via_supervisor(dir,key)
+                if peer>=0 {
+                    defer close_fd(peer)
+                    forward_output(fd,peer)
+                    return
+                }
+            }
+        }
+    }
+    let args=job.args
     let pipe=Vec.filled<i32>(2,0)
     check(Kernel.pipe(mut pipe,0x80000)==0,"exec pipe failed")?
     let child=Kernel.fork()
@@ -519,22 +535,13 @@ priv fn exec_api(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Fs, s
         let _=Kernel.redirect(pipe[1],1)
         let _=Kernel.redirect(pipe[1],2)
         close_fd(pipe[1])
-        let result=enter(dir,args) ?? 125
+        let result=enter(dir,args,true,filter,job.stamp) ?? 125
         Kernel.halt(result.to_i32())
     }
     close_fd(pipe[1])
-    let head="HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n"
-    let _=output(fd,std.bytes.of_str(head))
-    let buf=Vec.filled<u8>(32768,0)
-    loop {
-        let got=Kernel.read_fd(pipe[0],mut buf,32768)
-        if got<=0 { break }
-        let size=got.to_u32()
-        let frame: Vec<u8>=[1,0,0,0,0,0,(size>>8).to_u8(),(size&255).to_u8()]
-        if !output(fd,frame) || !output(fd,buf[0..got.to_u64()]) { break }
-    }
+    forward_output(fd,pipe[0])
     close_fd(pipe[0])
     let code=wait_for(child)
-    temporary("$root/pending","$code")?
-    move_to("$root/pending","$root/exit")?
+    temporary("$root.pending","$code")?
+    move_to("$root.pending","$root.status")?
 }

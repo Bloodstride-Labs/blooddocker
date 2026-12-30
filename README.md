@@ -10,7 +10,7 @@
   <a href="https://github.com/Bloodstride-Labs/blooddocker/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-b2142a" alt="MIT"></a>
 </p>
 
-**Experimental 0.2.1 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
+**Experimental 0.2.2 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
 
 [Desktop](#desktop) · [Timings](benchmarks/README.md) · [Build](#build) · [Try it offline](#try-it-offline) · [Run a web service](#run-a-web-service) · [Use the Docker CLI](#use-the-docker-cli) · [Compatibility](#compatibility) · [Contribute](CONTRIBUTING.md)
 
@@ -22,13 +22,17 @@ Download `blooddocker-linux-amd64` from a successful [main branch build](https:/
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./blooddocker_0.2.1_amd64.deb
+sudo apt install ./blooddocker_0.2.2_amd64.deb
 blooddocker version
 sudo blooddocker bootstrap
 sudo blooddocker run --rm busybox echo hello
 ~~~
 
 The package installs the CLI in /usr/bin and the examples in /usr/share/blooddocker/examples. Run the web and Compose commands from /usr/share/blooddocker when using the package. It leaves Docker contexts alone and starts no service. Use `blooddocker` in place of `./out/blooddocker` in the examples below. Skip bootstrap if the store already has the image. Uninstall with `sudo apt remove blooddocker`. Removing the package leaves the container store intact.
+
+## Same Docker client
+
+On the tested WSL2 machine, Docker CLI 29.1.3 completed a temporary BusyBox launch in 47.14 ms with Blooddocker and 49.49 ms with Kiri. Median latency for a 1 MiB temporary write was 50.87 ms versus 53.07 ms. Running echo in a live container took 28.24 ms versus 29.29 ms. Each result pools 303 samples. See the [raw timings, p95 and full method](benchmarks/README.md).
 
 ## Desktop
 
@@ -37,7 +41,7 @@ The package installs the CLI in /usr/bin and the examples in /usr/share/blooddoc
 Install the optional GTK 3 package alongside the CLI in a disposable Ubuntu graphical VM or Ubuntu WSL2 with WSLg. Start the desktop as your ordinary login. A terminal asks sudo for a short-lived authorization to run engine commands. The GUI uses the default local store. The package does not create a VM, start a background service or change Docker contexts.
 
 ~~~sh
-sudo apt install ./blooddocker_0.2.1_amd64.deb ./blooddocker-desktop_0.2.1_amd64.deb
+sudo apt install ./blooddocker_0.2.2_amd64.deb ./blooddocker-desktop_0.2.2_amd64.deb
 blooddocker-desktop
 ~~~
 
@@ -192,7 +196,7 @@ sudo docker --host unix:///var/lib/blooddocker/engine.sock pull hello-world:late
 sudo docker --host unix:///var/lib/blooddocker/engine.sock run --rm hello-world
 ~~~
 
-The HTTP server implements a subset of the [Docker Engine API](https://docs.docker.com/reference/api/engine/version/v1.47/). Its version response supports client negotiation. The compatibility suite uses an isolated local socket for every client operation.
+The local API uses a bounded worker pool. [Worker tests](tests/workers.py) exercise recovery, stale commands and connection recycling. [Service execution tests](tests/service_exec.py) cover overlapping commands, large output and isolation. The HTTP server implements a subset of the [Docker Engine API](https://docs.docker.com/reference/api/engine/version/v1.47/). Its version response supports client negotiation. The compatibility suite uses an isolated local socket for every client operation.
 
 ## Compatibility
 
