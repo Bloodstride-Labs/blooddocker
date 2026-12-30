@@ -139,7 +139,24 @@ priv fn checked(name: str) -> str fails { Problem } {
     name.clone()
 }
 
-priv fn image_key(image: str) -> str fails { Problem } {
+// The Docker CLI qualifies short names for /images/create, but can send
+// an unqualified tag in the following /containers/create request.
+priv fn hub_name(reference: str) -> str {
+    let name=reference.clone()
+    for prefix in ["docker.io/","index.docker.io/"] {
+        if name.starts_with(prefix) {
+            name=name[prefix.len()..name.len()].clone()
+            break
+        }
+    }
+    if name.starts_with("library/") && name.split("/").len()==2 {
+        return name[8..name.len()].clone()
+    }
+    name
+}
+
+priv fn image_key(reference: str) -> str fails { Problem } {
+    let image=hub_name(reference)
     check(image.len()>0 && image.len()<=180,"invalid image name")?
     let key = ""
     for i in 0..image.len() {

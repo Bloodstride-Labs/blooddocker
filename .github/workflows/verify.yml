@@ -38,7 +38,8 @@ jobs:
       - name: Verify the sample project
         run: |
           sudo dpkg -i out/blooddocker_*_amd64.deb
-          sudo timeout -k 10 90 bash tests/example.sh /usr/bin/blooddocker
+          cd /usr/share/blooddocker
+          sudo timeout -k 10 90 bash "$GITHUB_WORKSPACE/tests/example.sh" /usr/bin/blooddocker
       - name: Check Docker Hub from a disposable store
         if: github.event_name == 'workflow_dispatch' && inputs.registry
         run: sudo timeout -k 10 180 bash tests/registry.sh "$PWD/out/blooddocker"
