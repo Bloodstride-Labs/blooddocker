@@ -9,12 +9,13 @@ package="blooddocker_${version}_amd64.deb"
 root=$(mktemp -d /tmp/blooddocker-deb.XXXXXXXX)
 trap 'rm -rf -- "$root"' EXIT
 docs="$root/usr/share/doc/blooddocker"
-install -d "$root/DEBIAN" "$root/usr/bin" "$docs/examples/web"
+shared="$root/usr/share/blooddocker"
+install -d "$root/DEBIAN" "$root/usr/bin" "$docs" "$shared/examples/web"
 install -m 755 out/blooddocker "$root/usr/bin/blooddocker"
 install -m 644 LICENSE "$docs/copyright"
 install -m 644 README.md SECURITY.md "$docs/"
-install -m 644 examples/compose.yaml "$docs/examples/"
-install -m 644 examples/web/Dockerfile examples/web/index.html "$docs/examples/web/"
+install -m 644 examples/compose.yaml "$shared/examples/"
+install -m 644 examples/web/Dockerfile examples/web/index.html "$shared/examples/web/"
 cat > "$root/DEBIAN/control" <<EOF
 Package: blooddocker
 Version: $version

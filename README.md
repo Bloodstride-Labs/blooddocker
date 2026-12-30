@@ -28,7 +28,7 @@ sudo blooddocker bootstrap
 sudo blooddocker run --rm busybox echo hello
 ~~~
 
-The package installs the CLI in /usr/bin and the examples in /usr/share/doc/blooddocker/examples. It leaves Docker contexts alone and starts no service. Use `blooddocker` in place of `./out/blooddocker` in the examples below. Skip bootstrap if the store already has the image. Uninstall with `sudo apt remove blooddocker`. Removing the package leaves the container store intact.
+The package installs the CLI in /usr/bin and the examples in /usr/share/blooddocker/examples. Run the web and Compose commands from /usr/share/blooddocker when using the package. It leaves Docker contexts alone and starts no service. Use `blooddocker` in place of `./out/blooddocker` in the examples below. Skip bootstrap if the store already has the image. Uninstall with `sudo apt remove blooddocker`. Removing the package leaves the container store intact.
 
 ## Build
 
@@ -138,6 +138,9 @@ In another terminal point the stock client explicitly at the private socket. The
 sudo docker --host unix:///var/lib/blooddocker/engine.sock version
 sudo docker --host unix:///var/lib/blooddocker/engine.sock run --rm busybox echo hello
 sudo docker --host unix:///var/lib/blooddocker/engine.sock ps -a
+# Optional online check
+sudo docker --host unix:///var/lib/blooddocker/engine.sock pull hello-world:latest
+sudo docker --host unix:///var/lib/blooddocker/engine.sock run --rm hello-world
 ~~~
 
 The HTTP server implements a subset of the [Docker Engine API](https://docs.docker.com/reference/api/engine/version/v1.47/). Its version response supports client negotiation. The compatibility suite uses an isolated local socket for every client operation.
@@ -154,7 +157,7 @@ The HTTP server implements a subset of the [Docker Engine API](https://docs.dock
 | Networking | Private loopback, shared container namespace, explicit host mode, loopback TCP publishing | No bridge, NAT, DNS service discovery or UDP forwarding. Default containers have no outgoing internet route. |
 | Storage | Independent filesystem copies and named volumes, read-only mounts, volume ls/create/inspect/rm | No overlay sharing or arbitrary host bind mounts |
 | Projects | Named YAML/JSON services, commands, environment, ports, named volumes, up/ps/down | A subset handled by the Blooddocker CLI. No general Docker Compose plugin compatibility, automatic dependency scheduling or health checks. |
-| Docker client | Ping, version, info, image listing, create/start, non-interactive run, wait, logs, inspect, exec, basic volumes and removal | No events, streaming stats, interactive attach, full filtering or remote daemon transport |
+| Docker client | Ping, version, info, Docker Hub pull, image listing, create/start, non-interactive run, wait, logs, inspect, exec, basic volumes and removal | No events, streaming stats, interactive attach, full filtering or remote daemon transport |
 
 Use `--memory 64m --cpus 0.5 --pids-limit 32` before the image name to apply resource limits. Use `--network host` only for trusted processes that explicitly need host networking. The server and CLI must use the same BLOODDOCKER_ROOT if you select a custom store.
 
@@ -166,7 +169,7 @@ Use `--memory 64m --cpus 0.5 --pids-limit 32` before the image name to apply res
 
 ## Verification
 
-Run [the integration tests](tests/linux.sh) in a disposable Linux VM. Install a Docker CLI for the compatibility checks. Test inputs are generated locally. The separate [registry check](tests/registry.sh) needs internet access.
+Run [the integration tests](tests/linux.sh) in a disposable Linux VM. Install a Docker CLI for the compatibility checks. Test inputs are generated locally. The separate [registry check](tests/registry.sh) needs internet access. With a Docker CLI installed it also pulls and runs hello-world through the private socket.
 
 ~~~sh
 sudo bash tests/linux.sh "$PWD/out/blooddocker"

@@ -181,6 +181,7 @@ client() {
 }
 client version --format '{{.Server.Version}}' | grep -q '0.1.0'
 client image ls --format '{{.Repository}}' | grep -q busybox
+test "$(client run --rm docker.io/library/busybox:latest echo normalized)" = normalized
 client create --name batch busybox echo batch-result
 client start batch
 test "$(client wait batch)" = 0

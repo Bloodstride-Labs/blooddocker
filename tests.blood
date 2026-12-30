@@ -6,9 +6,21 @@ test "store paths reject empty names and path traversal" {
     }
     assert valid("cache-1.db")
     assert container("/store","demo")?=="/store/containers/demo"
-    assert image_key("library/alpine:3.21")?=="library+alpine=3.21"
+    assert image_key("library/alpine:3.21")?=="alpine=3.21"
     assert image_key("app")?==image_key("app:latest")?
     assert (image_key("../x") ?? "invalid")=="invalid"
+}
+
+test "Hub shorthand and Docker client names share a tag" {
+    let key=image_key("hello-world")?
+    for name in ["library/hello-world","docker.io/library/hello-world:latest","index.docker.io/hello-world:latest"] {
+        assert image_key(name)?==key
+    }
+    assert image_key("docker.io/example/demo:1")?==image_key("example/demo:1")?
+    assert image_key("example/demo:1")?!=image_key("demo:1")?
+    assert image_key("example/library/demo:1")?!=image_key("demo:1")?
+    assert image_key("alpine:3.21")?!=image_key("alpine:latest")?
+    assert (image_key("docker.io/library/") ?? "invalid")=="invalid"
 }
 
 test "resource budgets and ports reject invalid input" {
