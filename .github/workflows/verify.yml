@@ -65,6 +65,7 @@ jobs:
           image=$(find "$RUNNER_TEMP/guest-kernel/boot" -name 'vmlinuz-*' -print -quit)
           chmod u+r "$image"
           bash tests/rootless-vm.sh "$PWD/out/blooddocker" "$image"
+          bash tests/rootless-vm.sh "$PWD/out/blooddocker" "$image" --reboot
       - name: Verify the sample project
         run: |
           sudo dpkg -i out/blooddocker_*_amd64.deb out/blooddocker-desktop_*_amd64.deb
