@@ -10,7 +10,7 @@
   <a href="https://github.com/Bloodstride-Labs/blooddocker/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-b2142a" alt="MIT"></a>
 </p>
 
-**Experimental 0.5.1 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
+**Experimental 0.5.2 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
 
 [Rootless](#rootless-mode) · [Desktop](#desktop) · [Timings](benchmarks/README.md) · [Build](#build) · [Try it offline](#try-it-offline) · [Run a web service](#run-a-web-service) · [Use the Docker CLI](#use-the-docker-cli) · [Compatibility](#compatibility) · [Contribute](CONTRIBUTING.md)
 
@@ -22,7 +22,7 @@ Download `blooddocker-linux-amd64` from a successful [main branch build](https:/
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./blooddocker_0.5.1_amd64.deb
+sudo apt install ./blooddocker_0.5.2_amd64.deb
 blooddocker version
 sudo blooddocker bootstrap
 sudo blooddocker run --rm busybox echo hello
@@ -93,6 +93,8 @@ bash tests/rootless-vm.sh out/blooddocker /path/to/vmlinuz --reboot
 
 To exercise an offline upgrade, rollback and re-upgrade with a fresh throwaway service, run `bash tests/offline-upgrade.sh /path/to/blooddocker-0.5.0 out/blooddocker`. Each step stops the service using the same binary that launched it. The test keeps one volume across all four starts.
 
+Version 0.5.2 waits for supervisor cleanup before a managed stop returns, including during restart backoff. With older versions, run `blooddocker wait NAME` after stopping a managed service before inspecting the exit code or switching binaries.
+
 ## Restart policies
 
 Apply policies to retained containers. For example, after bootstrapping BusyBox, try a command that exits with an error. Use one consistent engine store.
@@ -149,7 +151,7 @@ The exec difference was small and the older Blooddocker release had a lower exec
 Install the optional GTK 3 package alongside the CLI in a disposable Ubuntu graphical VM or Ubuntu WSL2 with WSLg. Start the desktop as your ordinary login. A terminal asks sudo for a short-lived authorization to run engine commands. The GUI uses the default local store. The package does not create a VM, start a background service or change Docker contexts.
 
 ~~~sh
-sudo apt install ./blooddocker_0.5.1_amd64.deb ./blooddocker-desktop_0.5.1_amd64.deb
+sudo apt install ./blooddocker_0.5.2_amd64.deb ./blooddocker-desktop_0.5.2_amd64.deb
 blooddocker-desktop
 ~~~
 

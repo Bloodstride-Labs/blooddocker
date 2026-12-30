@@ -34,6 +34,9 @@ for round in 1 2 3 4; do
     "$bin" inspect checkout | jq -e '.health=="healthy" and .restarts==0' >/dev/null
     test "$("$bin" exec checkout cat /data/orders | grep -c '^order$')" = "$round"
     "$bin" stop checkout
+    # Earlier versions can return after removing the manager marker
+    # while exit publication is still pending. Wait on those versions.
+    if [[ $bin == "$old" ]]; then timeout 10 "$bin" wait checkout >/dev/null;fi
     "$bin" inspect checkout | jq -e '.pid==0 and .state=="exited"' >/dev/null
 done
 "$new" rm checkout
