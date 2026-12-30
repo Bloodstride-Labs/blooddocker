@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 # Ephemeral initramfs. No network, shared filesystems or host disks.
-if [[ $# -lt 2 || $# -gt 3 || ( $# == 3 && $3 != --reboot ) ]]; then
-  echo "Usage: bash tests/rootless-vm.sh ENGINE VMLINUZ [--reboot]" >&2
+if [[ $# -lt 2 || $# -gt 3 || ( $# == 3 && $3 != --reboot && $3 != --delegated ) ]]; then
+  echo "Usage: bash tests/rootless-vm.sh ENGINE VMLINUZ [--reboot|--delegated]" >&2
   exit 2
 fi
 here=$(cd "$(dirname "$0")" && pwd)
@@ -33,6 +33,9 @@ chmod 755 "$dir"
 install -m 755 "$here/guest-init.sh" "$dir/init"
 if [[ ${3:-} == --reboot ]]; then
   install -m 755 "$here/reboot-case.sh" "$dir/case.sh"
+elif [[ ${3:-} == --delegated ]]; then
+  install -m 755 "$here/delegated.sh" "$dir/case.sh"
+  touch "$dir/delegated-fixture"
 else
   install -m 755 "$here/rootless.sh" "$dir/case.sh"
 fi
