@@ -1,7 +1,7 @@
 namespace blooddocker
 
 priv fn help() needs { Kernel, std.sys.Stdio, std.sys.ProcSys } {
-    say("blooddocker 0.5.5  |  Linux container engine")
+    say("blooddocker 0.5.6  |  Linux container engine")
     say("  rootless COMMAND | rootless shell   use mapped subordinate IDs")
     say("  bootstrap [IMAGE]                  make a local BusyBox image")
     say("  pull IMAGE[:TAG]                   fetch a public Docker Hub image")
@@ -25,17 +25,35 @@ priv fn help() needs { Kernel, std.sys.Stdio, std.sys.ProcSys } {
     say("  serve                              listen on a local Unix socket")
 }
 
+priv fn release_volumes(holds: Vec<i32>) needs { Kernel } {
+    for fd in holds { close_fd(fd) }
+}
+
+priv fn reserve_volumes(base: str,cfg: Config) -> Vec<i32> needs { Kernel } fails { Problem } {
+    let holds=Vec.new<i32>()
+    try {
+        for item in cfg.mounts {
+            let parts=item.split(":")
+            check(parts.len()==2 || (parts.len()==3 && parts[2]=="ro"),"use volume:/path[:ro]")?
+            let id=checked(parts[0])?
+            holds.push(volume_lock("$base/volumes/$id",false)?)
+        }
+    } catch { Problem { message } => {
+        release_volumes(holds)
+        fail problem(message)
+    } }
+    holds
+}
+
 priv fn prepare(base: str, name: str, cfg: Config, transient: bool, restart: str, probe: Probe, auto_remove: bool) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     let dir=container(base,name)?
     check(name.len()<=63,"container name too long")?
     check(!cfg.entry.is_empty() || !cfg.cmd.is_empty(),"image requires a command")?
     validate_network(cfg)?
-    for item in cfg.mounts {
-        let parts=item.split(":")
-        check(parts.len()==2 || (parts.len()==3 && parts[2]=="ro"),"use volume:/path[:ro]")?
-        let id=checked(parts[0])?
-        check(exists("$base/volumes/$id"),"create volume $id first")?
-    }
+    // Reference validation and container publication are one critical
+    // section. Multiple creators can share the same volume concurrently.
+    let holds=reserve_volumes(base,cfg)?
+    defer release_volumes(holds)
     let policy=parse_restart(restart)?
     check(!transient || policy.mode=="no","--rm conflicts with a restart policy")?
     let src=image_path(base,cfg.image)?
@@ -208,7 +226,8 @@ priv fn volume(base: str,args: Vec<str>) needs { Kernel, std.sys.Fs, std.sys.Std
     if op=="create" { fresh(path)? }
     else if op=="inspect" { check(exists(path),"no such volume")?;say(path);return }
     else if op=="rm" {
-        check(exists(path),"no such volume")?
+        let hold=volume_lock(path,true)?
+        defer close_fd(hold)
         for c in directories("$base/containers")? {
             let cfg=try { load("$base/containers/$c/config.json")? } catch {
                 Problem { message } => {
@@ -227,7 +246,7 @@ priv fn volume(base: str,args: Vec<str>) needs { Kernel, std.sys.Fs, std.sys.Std
 
 priv fn dispatch(args: Vec<str>) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Problem } {
     if args.len()==0 || args[0]=="help" || args[0]=="--help" { help(); return 0 }
-    if args[0]=="version" || args[0]=="--version" { say("blooddocker 0.5.5"); return 0 }
+    if args[0]=="version" || args[0]=="--version" { say("blooddocker 0.5.6"); return 0 }
     let base=setup()?
     let cmd=args[0]
     if cmd=="login" || cmd=="logout" || cmd=="push" || cmd=="fetch" {

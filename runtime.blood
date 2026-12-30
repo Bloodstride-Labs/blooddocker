@@ -10,6 +10,27 @@ priv fn lock_path(path: str) -> i32 needs { Kernel, std.sys.ProcSys } fails { Pr
     fd
 }
 
+// Lock the volume directory itself. Check its identity after flock so
+// a remover cannot unlink and replace a volume between open and lock.
+priv fn volume_lock(path: str, removing: bool) -> i32 needs { Kernel } fails { Problem } {
+    let fd=Kernel.open(z(path),0xb0000,0)
+    check(fd>=0,"no such volume")?
+    errdefer close_fd(fd)
+    let operation=if removing { 6i32 } else { 5i32 }
+    check(Kernel.lock(fd,operation)==0,"volume busy, retry after the pending operation")?
+    let handle=[0u8;256]
+    let current=[0u8;256]
+    // Linux statx, STATX_INO, AT_EMPTY_PATH and AT_SYMLINK_NOFOLLOW.
+    check(Kernel.statx(fd,z(""),4096,256,mut handle)==0 &&
+        Kernel.statx(-100,z(path),256,256,mut current)==0 &&
+        (handle[1]&1)==1 && (current[1]&1)==1,"volume disappeared")?
+    for i in 0..8u64 {
+        // stx_ino and the stx_dev_major/minor pair.
+        check(handle[32+i]==current[32+i] && handle[136+i]==current[136+i],"volume changed")?
+    }
+    fd
+}
+
 priv fn close_fd(fd: i32) needs { Kernel } { let _=Kernel.close(fd) }
 
 priv fn wait_for(pid: i32) -> u8 needs { Kernel } {
