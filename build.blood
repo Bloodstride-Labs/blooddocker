@@ -25,16 +25,28 @@ priv fn absolute(cwd: str, path: str) -> str fails { Problem } {
     "/$joined"
 }
 
-priv fn copy_context(fs: str, src: str, target: str, depth: u64) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Problem } {
+priv fn copy_context(fs: str, src: str, target: str, depth: u64, scope: CopyScope) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Problem } {
     check(depth<=48,"COPY nesting limit")?
-    let node=try { std.sys.Fs.stat(src)? } catch { _ => fail problem("COPY source does not exist: $src") }
+    let rel=if scope.local && src!=scope.base { src[scope.base.len()+1..src.len()].clone() } else { "" }
+    let omit=scope.local && excluded(scope.rules,rel)
+    if omit && depth==0 { fail problem("COPY source excluded by ignore rules") }
+    let node=try { std.sys.Fs.lstat(src)? } catch { _ => fail problem("COPY source does not exist: $src") }
+    if omit && !(node.kind is .Dir) { return }
+    if !omit && scope.local {
+        for segment in rel.split("/") {
+            check(segment!=".git" && segment!=".env","exclude .git and .env from the build context")?
+        }
+    }
     if node.kind is .Dir {
-        let _=secure_dir(fs,target)?
+        if !omit { let _=secure_dir(fs,target)? }
+        else {
+            let descend=for rule in scope.rules { if rule.keep { break true } } else { false }
+            if !descend { return }
+        }
         let items=try { std.sys.Fs.list(src)? } catch { _ => fail problem("cannot read build context") }
         for x in items {
-            check(!x.name.starts_with(".git") && x.name!=".env","exclude .git and .env from the build context")?
             let child=absolute(target,x.name)?
-            copy_context(fs,"$src/${x.name}",child,depth+1)?
+            copy_context(fs,"$src/${x.name}",child,depth+1,scope)?
         }
         return
     }
@@ -80,7 +92,7 @@ priv fn build_image(base: str, request: BuildRequest) needs { Kernel, std.sys.Pr
     check(!exists(dest),"tag already exists")?
     let context=capture(["/usr/bin/realpath","-e","--",root.clone()])?
     check(context!="/" && context!=base && !base.starts_with("$context/"),"invalid build context")?
-    check(!exists("$context/.dockerignore"),".dockerignore is unsupported; use a minimal build context")?
+    let rules=context_rules(context)?
     let source=read("$context/Dockerfile")?
     let stage=stage_dir(base)?
     defer discard(stage)
@@ -162,7 +174,11 @@ priv fn build_image(base: str, request: BuildRequest) needs { Kernel, std.sys.Pr
                 let pieces=src.split("/")
                 target=absolute(target,pieces[pieces.len()-1])?
             }
-            copy_context(fs,src,target,0)?
+            if offset==1 {
+                check(src==if path=="/" { origin.clone() } else { "$origin$path" },"symlinks in local COPY sources are unsupported")?
+            }
+            let scope=CopyScope { base:origin.clone(),rules:rules.clone(),local:offset==1 }
+            copy_context(fs,src,target,0,scope)?
         } else if op=="RUN" {
             let temp=cfg.clone()
             temp.entry=[]

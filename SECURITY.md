@@ -25,3 +25,7 @@ For a suspected security problem, contact the maintainer privately using the con
 ## Command execution
 
 The local API uses up to 128 workers. Each control connection has a receive timeout. Completed command records may include arguments. Recent records stay on disk until the next eligible cleanup pass. There is no hard storage quota. Do not put secrets in command arguments. A retained API workload can have a second Unix socket in its private host-side container directory. This socket receives opaque execution IDs, never shell strings or host paths. Keep the entire state directory private. A live command uses the same mount tree, numeric user, privilege restrictions and cgroup membership as the workload. The main process may outlive the API. Stop workloads explicitly before removing or upgrading the engine.
+
+## Restart and build operations
+
+The always and unless-stopped policies can launch previously started workloads when serve starts. Only use a trusted store. Stop and remove services that should never run again. Unbounded retries can grow logs and consume storage. Use a retry limit for a failing job. Review the supported ignore-file subset in the README. An ignore list is not a secret-management mechanism. Keep credentials outside the build directory.

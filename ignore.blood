@@ -1,0 +1,102 @@
+namespace blooddocker
+
+struct Ignore { keep: bool, parts: Vec<str> }
+struct CopyScope { base: str, rules: Vec<Ignore>, local: bool }
+
+priv fn patterns(content: str) -> Vec<Ignore> fails { Problem } {
+    check(content.len()<=65536,".dockerignore exceeds 64 KiB")?
+    let rules=Vec.new<Ignore>()
+    for line in content.lines() {
+        if line.starts_with("#") { continue }
+        let item=line.trim()
+        if item=="" || item=="." { continue }
+        let keep=item.starts_with("!")
+        if keep { item=item[1..item.len()].trim() }
+        check(!item.is_empty() && item.len()<=1024 && clean(item),"invalid .dockerignore rule")?
+        check(!item.contains("\\") && !item.contains("[") && !item.contains("]"),"unsupported escape or bracket expression in .dockerignore")?
+        let parts=Vec.new<str>()
+        for part in item.split("/") {
+            if part=="" || part=="." { continue }
+            check(part!=".." && (part=="**" || !part.contains("**")),"use ** as a separate component and avoid ..")?
+            parts.push(part.clone())
+        }
+        check(!parts.is_empty() && parts.len()<=64 && rules.len()<512,"invalid or excessive ignore rules")?
+        rules.push(Ignore { keep,parts })
+    }
+    rules
+}
+
+// Dynamic programming over complete UTF-8 characters. * cannot match
+// a slash and ? consumes exactly one character, even outside ASCII.
+priv fn component(pattern: str, part: str) -> bool {
+    if !pattern.contains("*") && !pattern.contains("?") { return pattern==part }
+    let seen=Vec.filled<bool>(part.len()+1,false)
+    seen[0]=true
+    let p=0u64
+    while p<pattern.len() {
+        let ch=std.text.scalar_at(pattern,p)
+        p+=std.text.scalar_len(pattern.byte(p))
+        let i=0u64
+        let previous=seen[0]
+        if ch!=42 { seen[0]=false }
+        while i<part.len() {
+            let next=i+std.text.scalar_len(part.byte(i))
+            let prior=seen[next]
+            if ch==42 { seen[next]=seen[i] || prior }
+            else { seen[next]=previous && (ch==63 || ch==std.text.scalar_at(part,i)) }
+            previous=prior
+            i=next
+        }
+    }
+    seen[part.len()]
+}
+
+priv fn matches(rule: Ignore, parts: Vec<str>) -> bool {
+    let states=Vec.filled<bool>(parts.len()+1,false)
+    states[0]=true
+    for pattern in rule.parts {
+        if pattern=="**" {
+            for i in 0..parts.len() { states[i+1]=states[i+1] || states[i] }
+        } else {
+            for offset in 0..parts.len() {
+                let i=parts.len()-1-offset
+                states[i+1]=states[i] && component(pattern,parts[i])
+            }
+            states[0]=false
+        }
+    }
+    // Matching a parent directory applies to all its children.
+    for i in 1..states.len() { if states[i] { return true } }
+    false
+}
+
+priv fn excluded(rules: Vec<Ignore>, path: str) -> bool {
+    if path=="" { return false }
+    if path=="Dockerfile" || path==".dockerignore" || path=="Dockerfile.dockerignore" { return true }
+    let parts=path.split("/")
+    let omit=false
+    for rule in rules {
+        if matches(rule,parts) { omit= !rule.keep }
+    }
+    omit
+}
+
+priv fn context_rules(base: str) -> Vec<Ignore> needs { Kernel,std.sys.Fs,std.sys.ProcSys } fails { Problem } {
+    for leaf in ["Dockerfile.dockerignore",".dockerignore"] {
+        let file="$base/$leaf"
+        if !exists(file) { continue }
+        let info=try { std.sys.Fs.lstat(file)? } catch { _ => fail problem("cannot read ignore file") }
+        check(info.kind is .File && info.len<=65536,"expected a regular ignore file under 64 KiB")?
+        return patterns(read(file)?)?
+    }
+    []
+}
+
+test "ignore rules follow order, path boundaries and Unicode" {
+    let rules=patterns("# comment\n/logs/\n!logs/public/*.txt\n**/*.tmp\nbuild/**/intermediate\nfile?.csv\n")?
+    assert excluded(rules,"logs/detail/error") && !excluded(rules,"logs/public/info.txt")
+    assert excluded(rules,"test.tmp") && excluded(rules,"data/nested/test.tmp")
+    assert excluded(rules,"build/intermediate/x") && excluded(rules,"build/a/b/intermediate/x")
+    assert excluded(rules,"fileé.csv") && !excluded(rules,"file12.csv")
+    assert !excluded(rules,"catalogs/secret") && !excluded(rules,"docs/logs/error")
+}

@@ -1,0 +1,131 @@
+namespace blooddocker
+
+struct Restart { mode: str, limit: u64 = 0 }
+
+priv fn parse_restart(s: str) -> Restart fails { Problem } {
+    if s=="no" || s=="always" || s=="unless-stopped" || s=="on-failure" {
+        return Restart { mode:s.clone() }
+    }
+    let pieces=s.split(":")
+    check(pieces.len()==2 && pieces[0]=="on-failure","expected no, always, unless-stopped or on-failure[:N]")?
+    let limit=number(pieces[1])?
+    check(limit>=1 && limit<=10000,"on-failure retry limit is 1 to 10000")?
+    Restart { mode:"on-failure",limit }
+}
+
+priv fn restart_spec(host: std.json.Value) -> str fails { Problem } {
+    let p=field(host,"RestartPolicy")
+    if p.is_null() { return "no" }
+    check(p.is_object(),"expected RestartPolicy object")?
+    let value=string(p,"Name")
+    let name=if value.is_empty() { "no" } else { value.clone() }
+    let raw=field(p,"MaximumRetryCount")
+    let count=if raw.is_null() { 0u64 } else { raw.as_u64() ?? 10001u64 }
+    check(!name.contains(":") && (count==0 || name=="on-failure"),"invalid restart policy")?
+    let text=if count>0 { "$name:$count" } else { name.clone() }
+    let _=parse_restart(text)?
+    text
+}
+
+priv fn retries(p: Restart,code: u8,attempts: u64) -> bool {
+    p.mode=="always" || p.mode=="unless-stopped" ||
+        (p.mode=="on-failure" && code!=0 && (p.limit==0 || attempts<p.limit))
+}
+
+priv fn managed(dir: str) -> bool needs { Kernel, std.sys.Fs, std.sys.ProcSys } {
+    let saved=std.sys.Fs.read_text("$dir/manager") ?? ""
+    let num=number(saved.split(" ")[0]) ?? 0
+    num>1 && num<2147483648 && identity(num.to_i32())==saved
+}
+
+priv fn retry_delay(attempts: u64) -> u64 {
+    // Units of 50 ms. Double up to 30 seconds.
+    if attempts>=9 { return 600 }
+    let wait=2u64
+    for _n in 0..attempts { wait*=2 }
+    wait
+}
+
+// A monitor owns the existing live lock across attempts. The attempt
+// process unshares fresh namespaces and tears down ports and cgroups.
+// Only the initial attempt inherits the caller's readiness pipe.
+priv fn monitor(base: str,dir: str,name: str,cfg: Config,filter: u64,pipe: i32,p: Restart) -> u8 needs { Kernel,std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.ProcSys } fails { Problem } {
+    let token=identity(std.sys.Process.pid().to_i32())
+    check(!token.is_empty(),"cannot identify restart supervisor")?
+    atomic("$dir/manager",token)?
+    defer { std.sys.Fs.remove("$dir/manager") ?? () }
+    let attempts=0u64
+    let failures=0u64
+    let code=0u8
+    loop {
+        if exists("$dir/manual-stop") { break }
+        let notify=if attempts==0 { pipe } else { -1i32 }
+        let before=Kernel.now(0)
+        if attempts>0 {
+            if exists("$dir/process") { std.sys.Fs.remove("$dir/process") ?? () }
+            std.sys.Fs.remove("$dir/paused") ?? ()
+            atomic("$dir/restarts","$attempts")?
+        }
+        if exists("$dir/manual-stop") { break }
+        let child=Kernel.fork()
+        check(child>=0,"restart fork failed")?
+        if child==0 {
+            let status=try { supervise(base,dir,name,cfg,filter,notify)? } catch {
+                Problem { message } => { std.sys.Stdio.eprintln("blooddocker: $message");125u8 }
+            }
+            Kernel.halt(status.to_i32())
+        }
+        if attempts==0 { close_fd(pipe) }
+        code=wait_for(child)
+        if !exists("$dir/process") || !retries(p,code,attempts) || exists("$dir/manual-stop") { break }
+        if Kernel.now(0)-before>=10 { failures=0 }
+        let delay=retry_delay(failures)
+        for _i in 0..delay {
+            if exists("$dir/manual-stop") { break }
+            let _=Kernel.sleep(50000)
+        }
+        failures+=1
+        attempts+=1
+    }
+    code
+}
+
+priv fn stop_managed(dir: str,seconds: u64) needs { Kernel,std.sys.Fs,std.sys.ProcSys } fails { Problem } {
+    // Latch before signalling, including during a backoff with no PID.
+    write("$dir/manual-stop","1")?
+    let sent=0i32
+    for n in 0..(seconds*20+120) {
+        let pid=running(dir)
+        if pid==0 && !managed(dir) { return }
+        if pid>0 {
+            if n>=seconds*20 { send(dir,9) ?? () }
+            else if sent!=pid { send(dir,15) ?? ();sent=pid }
+        }
+        let _=Kernel.sleep(50000)
+    }
+    fail problem("restart supervisor is still stopping")
+}
+
+priv fn reconcile(base: str,filter: u64) needs { Kernel,std.sys.Process,std.sys.Fs,std.sys.Stdio,std.sys.ProcSys } fails { Problem } {
+    for name in directories("$base/containers")? {
+        let dir=container(base,name)?
+        if !exists("$dir/started") || !exists("$dir/restart-policy") { continue }
+        let policy=read("$dir/restart-policy")?
+        if policy!="always" && (policy!="unless-stopped" || exists("$dir/manual-stop")) { continue }
+        if running(dir)>0 || managed(dir) { continue }
+        try { let _=start(base,name,true,filter)? } catch {
+            Problem { message } => std.sys.Stdio.eprintln("blooddocker: cannot restore $name: $message")
+        }
+    }
+}
+
+test "restart policy retries only eligible exits" {
+    let p=parse_restart("on-failure:2")?
+    assert retries(p,1,0) && retries(p,137,1)
+    assert !retries(p,1,2) && !retries(p,0,0)
+    assert retry_delay(0)==2 && retry_delay(1)==4 && retry_delay(20)==600
+    for s in ["on-failure:0","unless-stopped:3","always:1","invalid","on-failure:-1"] {
+        let rejected=try { let _=parse_restart(s)?;false } catch { Problem { .. } => true }
+        assert rejected
+    }
+}

@@ -58,7 +58,7 @@ priv fn live_lock(dir: str) -> i32 needs { Kernel, std.sys.Fs, std.sys.ProcSys }
 priv fn wait_status(dir: str) -> u64 needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     let idle=0u64
     while !exists("$dir/exit") {
-        if running(dir)==0 {
+        if running(dir)==0 && !managed(dir) {
             check(exists("$dir/process") && idle<200,"no exit status available")?
             idle+=1
         } else { idle=0 }
@@ -76,7 +76,13 @@ priv fn send(dir: str, signal: i32) needs { Kernel, std.sys.Fs, std.sys.ProcSys 
     check(running(dir)==pid && Kernel.send_signal(fd,signal,0,0)==0,"cannot signal process")?
 }
 
+priv fn kill_request(dir: str) needs { Kernel,std.sys.Fs,std.sys.ProcSys } fails { Problem } {
+    if exists("$dir/restart-policy") { stop_managed(dir,0)? }
+    else { send(dir,9)? }
+}
+
 priv fn terminate(dir: str, seconds: u64) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    if exists("$dir/restart-policy") { stop_managed(dir,seconds)?;return }
     if running(dir)==0 { return }
     send(dir,15)?
     for i in 0..(seconds*20+40) {
@@ -294,6 +300,15 @@ priv fn start(base: str, name: str, detach: bool, filter: u64) -> u8 needs { Ker
     check(running(dir)==0,"container already running")?
     let fd=live_lock(dir)?
     defer close_fd(fd)
+    let policy=if exists("$dir/restart-policy") { parse_restart(read("$dir/restart-policy")?)? } else { Restart { mode:"no" } }
+    if policy.mode!="no" {
+        check(detach,"managed containers require detached start")?
+        if exists("$dir/manual-stop") {
+            try { std.sys.Fs.remove("$dir/manual-stop")? } catch { _ => fail problem("cannot clear manual stop") }
+        }
+        atomic("$dir/restarts","0")?
+        write("$dir/started","1")?
+    }
     std.sys.Fs.remove("$dir/paused") ?? ()
     if exists("$dir/exit") { std.sys.Fs.remove("$dir/exit") ?? () }
     std.sys.Fs.remove("$dir/process") ?? ()
@@ -324,12 +339,15 @@ priv fn start(base: str, name: str, detach: bool, filter: u64) -> u8 needs { Ker
             let _=Kernel.redirect(log,1)
             let _=Kernel.redirect(log,2)
         }
-        let code=try { supervise(base,dir,name,cfg,filter,notice[1])? } catch {
+        let code=try {
+            if policy.mode!="no" { monitor(base,dir,name,cfg,filter,notice[1],policy)? }
+            else { supervise(base,dir,name,cfg,filter,notice[1])? }
+        } catch {
             Problem { message } => { std.sys.Stdio.eprintln("blooddocker: $message"); 125u8 }
         }
         lifecycle(dir,"exit","$code") ?? ()
         close_fd(fd)
-        if detach { close_fd(notice[1]) }
+        if detach && policy.mode=="no" { close_fd(notice[1]) }
         Kernel.halt(code.to_i32())
     }
     if !detach { return wait_for(supervisor) }

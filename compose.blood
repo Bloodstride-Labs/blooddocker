@@ -14,7 +14,7 @@ priv fn allowed_fields(doc: std.json.Value, keys: Vec<str>) fails { Problem } {
 }
 
 priv fn service_config(base: str, service: std.json.Value) -> Config needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
-    allowed_fields(service,["image","command","entrypoint","environment","volumes","ports","working_dir","read_only","network_mode","user","pids_limit","mem_limit","depends_on","healthcheck"])?
+    allowed_fields(service,["image","command","entrypoint","environment","volumes","ports","working_dir","read_only","network_mode","user","pids_limit","mem_limit","depends_on","healthcheck","restart"])?
     let ref=string(service,"image")
     let path=image_dir(base,ref)?
     if !exists(path) { pull(base,ref)? }
@@ -83,6 +83,8 @@ priv fn compose(base: str, argv: Vec<str>) needs { Kernel, std.sys.Process, std.
         let name="$project-$service"
         let dir=container(base,name)?
         let spec=field(services,service)
+        let restart=if field(spec,"restart").is_null() { "no" } else { string(spec,"restart") }
+        let _=parse_restart(restart)?
         check(name.len()<=63,"service name too long")?
         if action=="config" { say("$name\t${string(spec,"image")}");continue }
         if action=="up" {
@@ -95,11 +97,11 @@ priv fn compose(base: str, argv: Vec<str>) needs { Kernel, std.sys.Process, std.
             check((read("$dir/project") ?? "")==project,"unrelated container named $name")?
         } else if action=="up" {
             let cfg=service_config(base,spec)?
-            create(base,name,cfg)?
+            prepare(base,name,cfg,false,restart)?
             write("$dir/project",project)?
         } else { continue }
         if action=="up" {
-            if running(dir)==0 { let _=start(base,name,true,0)? }
+            if running(dir)==0 && !managed(dir) { let _=start(base,name,true,0)? }
             if wait && !field(spec,"healthcheck").is_null() { wait_service(dir,service,"service_healthy",spec)? }
             say("$name\t${status(dir)}")
         } else if action=="down" {
