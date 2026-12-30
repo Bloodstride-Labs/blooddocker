@@ -203,7 +203,7 @@ for path in ["/_ping", "/version", "/containers/json?all=1", "/images/json"]:
     assert conn.sock is original
 conn.close()
 PY
-client version --format '{{.Server.Version}}' | grep -q '0.2.3'
+client version --format '{{.Server.Version}}' | grep -q '0.3.0'
 client image ls --format '{{.Repository}}' | grep -q busybox
 test "$(client run --rm docker.io/library/busybox:latest echo normalized)" = normalized
 client create --name batch busybox echo batch-result

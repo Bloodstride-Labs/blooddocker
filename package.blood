@@ -1,6 +1,6 @@
 Package {
     name: "blooddocker"
-    version: "0.2.3"
+    version: "0.3.0"
     toolchain: "0.0.25"
     entry: "blooddocker.main"
     ffi: Ffi { linux: Link { libs: ["seccomp"] }, symbols: ["kill", "getppid", "poll", "lseek", "chmod", "chown", "statx", "realpath", "getrandom", "ioctl", "seccomp_init", "seccomp_syscall_resolve_name", "seccomp_rule_add", "seccomp_load", "seccomp_release", "connect", "accept4", "signal", "shutdown", "pidfd_open", "pidfd_send_signal", "close_range", "fchdir", "pipe2", "time", "getuid", "fork", "_exit", "setsid", "dup2", "open", "close", "read", "write", "rmdir", "waitpid", "chdir", "chroot", "unshare", "mount", "sethostname", "setuid", "setgid", "setgroups", "prctl", "socket", "setsockopt", "bind", "listen", "umask", "flock", "setns", "usleep"] }

@@ -261,7 +261,7 @@ priv fn copy_tree(src: str, dst: str) needs { Kernel, std.sys.Process, std.sys.F
 }
 
 priv fn setup() -> str needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.ProcSys } fails { Problem } {
-    check(Kernel.uid()==0,"run as root in a dedicated Linux test VM")?
+    check(Kernel.uid()==0,"use blooddocker rootless COMMAND, or run as root in a dedicated Linux VM")?
     let base=std.os.env("BLOODDOCKER_ROOT") ?? "/var/lib/blooddocker"
     check(base.starts_with("/") && base.len()>2 && clean(base) && !base.contains("..") && !base.ends_with("/"),"use an absolute private state directory")?
     let _=Kernel.mask(63)
@@ -285,7 +285,12 @@ priv fn setup() -> str needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Env,
 
 pub fn main() -> u8 {
     provide { std.sys.Host, Kernel, std.sys.ProcSys } {
-        try { dispatch(std.os.args())? } catch {
+        let args=std.os.args()
+        try {
+            if !args.is_empty() && args[0]=="rootless" { rootless(args)?;125u8 }
+            else if !args.is_empty() && args[0]=="--mapped" { mapped(args)? }
+            else { dispatch(args)? }
+        } catch {
             Problem { message } => {
                 std.sys.Stdio.eprintln("blooddocker: $message")
                 125

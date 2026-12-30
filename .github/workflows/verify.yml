@@ -22,7 +22,7 @@ jobs:
       - name: Install Linux tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clang lld libseccomp-dev busybox-static iproute2 umoci libarchive-tools jq yq skopeo apache2-utils slirp4netns libgtk-3-dev xvfb xauth x11-utils fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends clang lld libseccomp-dev busybox-static iproute2 umoci libarchive-tools jq yq skopeo apache2-utils slirp4netns libgtk-3-dev uidmap cpio qemu-system-x86 xvfb xauth x11-utils fonts-dejavu-core
           docker --version
           test -x /usr/bin/yq
       - name: Verify compiler
@@ -50,6 +50,14 @@ jobs:
         run: |
           (cd "$RUNNER_TEMP" && apt-get download docker-registry && dpkg-deb -x docker-registry_*.deb registry)
           sudo timeout -k 10 120 bash tests/private-registry.sh "$PWD/out/blooddocker" "$RUNNER_TEMP/registry/usr/bin/docker-registry"
+      - name: Test rootless execution in an isolated Linux guest
+        run: |
+          kernel=$(apt-cache depends linux-image-virtual | awk '/Depends: linux-image-[0-9].*-generic$/ {print $2; exit}')
+          test -n "$kernel"
+          (cd "$RUNNER_TEMP" && apt-get download "$kernel" && dpkg-deb -x linux-image-*_amd64.deb guest-kernel)
+          image=$(find "$RUNNER_TEMP/guest-kernel/boot" -name 'vmlinuz-*' -print -quit)
+          chmod u+r "$image"
+          bash tests/rootless-vm.sh "$PWD/out/blooddocker" "$image"
       - name: Verify the sample project
         run: |
           sudo dpkg -i out/blooddocker_*_amd64.deb out/blooddocker-desktop_*_amd64.deb

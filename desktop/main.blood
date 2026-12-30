@@ -56,14 +56,16 @@ priv fn pump() needs { Gtk } {
     while Gtk.pending()!=0 { let _=Gtk.pump(0) }
 }
 priv fn problem(msg: str) -> Reply { Reply { ok:false,message:msg.clone() } }
-priv fn execute(argv: Vec<str>, interactive: bool) -> Reply needs { Gtk, std.sys.Process } {
-    let sudo=Gtk.uid()!=0
+priv fn execute(argv: Vec<str>, interactive: bool) -> Reply needs { Gtk, std.sys.Env, std.sys.Process } {
+    let rootless=(std.os.env("BLOODDOCKER_DESKTOP_ROOTLESS") ?? "")=="1"
+    let sudo=Gtk.uid()!=0 && !rootless
     let cmd=std.sys.command(if sudo { "/usr/bin/sudo" } else { "/usr/bin/blooddocker" })
     if sudo {
         std.sys.arg(mut cmd,"-n")
         std.sys.arg(mut cmd,"--")
         std.sys.arg(mut cmd,"/usr/bin/blooddocker")
     }
+    if rootless { std.sys.arg(mut cmd,"rootless") }
     for arg in argv { std.sys.arg(mut cmd,arg) }
     let result=if interactive {
         let options=std.sys.SpawnOptions { stdin:.Null,stdout:.Capture,stderr:.Capture,own_group:false,reset_sigpipe:true }
@@ -122,7 +124,7 @@ priv fn describe(v: View) needs { Gtk } {
     Gtk.text(v.output,z(info))
     activate(v)
 }
-priv fn refresh(mut v: View) needs { Gtk, std.sys.Process } {
+priv fn refresh(mut v: View) needs { Gtk, std.sys.Env, std.sys.Process } {
     let lists: Vec<Vec<str>> = [["ps","-a"],["images"],["volume","ls"]]
     let titles: Vec<str> = ["Containers","Images","Volumes"]
     Gtk.text(v.title,z(titles[v.mode]))
@@ -190,7 +192,7 @@ priv fn run_words(input: str) -> Vec<str> {
     }
     args
 }
-priv fn action(mut v: View, args: Vec<str>, redraw: bool) needs { Gtk, std.sys.Process } {
+priv fn action(mut v: View, args: Vec<str>, redraw: bool) needs { Gtk, std.sys.Env, std.sys.Process } {
     Gtk.text(v.output,z("Working…"))
     Gtk.sensitive(v.window,0)
     pump()
@@ -202,7 +204,7 @@ priv fn action(mut v: View, args: Vec<str>, redraw: bool) needs { Gtk, std.sys.P
     Gtk.text(v.output,z(msg))
 }
 
-priv fn app(path: str) -> u8 needs { Gtk, std.sys.Process, std.sys.Stdio } {
+priv fn app(path: str) -> u8 needs { Gtk, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if Gtk.init(0,0)==0 { std.sys.Stdio.eprintln("Open Blooddocker Desktop from a graphical Linux or WSLg session");return 1 }
     let window=Gtk.window(0)
     let _=Gtk.hold(window)
@@ -219,7 +221,8 @@ priv fn app(path: str) -> u8 needs { Gtk, std.sys.Process, std.sys.Stdio } {
     let mark=Gtk.pixbuf(z("$path/blooddocker.png"),140,115,1,0)
     if mark!=0 { let _=put(rail,Gtk.image(mark),false) }
     let _=label(rail,"Blooddocker","brand",false)
-    let _=label(rail,"Local workspace","lead",false)
+    let workspace=if (std.os.env("BLOODDOCKER_DESKTOP_ROOTLESS") ?? "")=="1" { "Rootless workspace" } else { "Local workspace" }
+    let _=label(rail,workspace,"lead",false)
     let _=label(rail,"RESOURCES","section",false)
     let nav=Vec.new<u64>()
     for s in ["Containers","Images","Volumes"] { nav.push(button(rail,s,"nav")) }

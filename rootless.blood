@@ -1,0 +1,63 @@
+namespace blooddocker
+
+// The host program always starts with the caller's ordinary credentials.
+// util-linux delegates subordinate range authorization to newuidmap and
+// newgidmap. Never fall back to a privileged invocation.
+priv fn rootless(args: Vec<str>) needs { Kernel, std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { Problem } {
+    let uid=Kernel.uid()
+    check(uid!=0,"use rootless as a regular user, without sudo")?
+    check(args.len()>1,"rootless COMMAND [OPTIONS] or rootless shell")?
+    let home=std.os.env("HOME") ?? ""
+    check(home.starts_with("/") && clean(home) && !home.contains(".."),"invalid HOME")?
+    let base=std.os.env("BLOODDOCKER_ROOT") ?? "$home/.local/share/blooddocker"
+    let path=try { std.sys.Process.self_path()? } catch { _ => fail problem("cannot find executable") }
+    let command: Vec<str> = ["unshare","--user","--map-auto","--map-root-user","--mount","--propagation","private","--",path.clone(),"--mapped","$uid"]
+    for i in 1..args.len() { command.push(args[i].clone()) }
+    let env: Vec<str> = ["HOME=$home","BLOODDOCKER_ROOT=$base","PATH=/usr/sbin:/usr/bin:/bin","LANG=C.UTF-8"]
+    let _=std.sys.ProcSys.execve("/usr/bin/unshare",command,env) ?? -1
+    fail problem("cannot start util-linux unshare. Install uidmap and util-linux")
+}
+
+priv fn check_map(map: str, owner: u64) fails { Problem } {
+    let caller=false
+    let range=false
+    for line in map.lines() {
+        let fields=words(line)
+        if fields.is_empty() { continue }
+        check(fields.len()==3,"unexpected namespace ID map")?
+        let inner=number(fields[0])?
+        let outer=number(fields[1])?
+        let count=number(fields[2])?
+        check(outer>0,"host root cannot be mapped")?
+        if inner==0 && count==1 && (owner==0 || owner==outer) { caller=true }
+        if inner==1 && count>=65535 { range=true }
+    }
+    check(caller && range,"need an assigned subordinate range of 65536 UIDs and GIDs")?
+}
+
+priv fn mapped(args: Vec<str>) -> u8 needs { Kernel, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    let owner=number(require_arg(args,1)?)?
+    check(owner>0 && Kernel.uid()==0,"expected a mapped regular user")?
+    check_map(read("/proc/self/uid_map")?,owner)?
+    check_map(read("/proc/self/gid_map")?,0)?
+    check(read("/proc/self/setgroups")?.trim()=="allow","supplementary group changes unavailable")?
+    check(Kernel.clear_groups(0,0)==0,"cannot drop supplementary groups")?
+    let op=require_arg(args,2)?
+    if op=="shell" {
+        check(args.len()==3,"rootless shell accepts no arguments")?
+        let home=std.os.env("HOME") ?? ""
+        let base=setup()?
+        let _=std.sys.ProcSys.execve("/bin/sh",["sh"],["HOME=$home","PATH=/usr/sbin:/usr/bin:/bin","BLOODDOCKER_ROOT=$base","LANG=C.UTF-8"]) ?? -1
+        fail problem("cannot start a local shell")
+    }
+    check(op!="--mapped" && op!="rootless","nested rootless request")?
+    dispatch(rest(args,2))?
+}
+
+test "rootless maps require real subordinate ranges" {
+    check_map("0 1000 1\n1 100000 65536\n",1000)?
+    for m in ["0 0 4294967295","0 1000 1","0 1001 1\n1 100000 65536","0 1000 1\n1 0 65535"] {
+        let denied=try { check_map(m,1000)?;false } catch { Problem { .. } => true }
+        assert denied
+    }
+}
