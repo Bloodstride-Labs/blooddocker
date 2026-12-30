@@ -39,6 +39,8 @@ jobs:
         run: sudo timeout -k 10 180 bash tests/linux.sh "$PWD/out/blooddocker"
       - name: Check the Docker Python SDK and CLI with a temporary socket
         run: sudo timeout -k 10 180 /usr/bin/python3 tests/client_matrix.py "$PWD/out/blooddocker"
+      - name: Verify immediate inspection and reuse after kill
+        run: sudo timeout -k 10 180 /usr/bin/python3 tests/kill_reuse.py "$PWD/out/blooddocker"
       - name: Stress concurrent startup, output and removal
         run: sudo timeout -k 10 180 python3 tests/concurrency.py "$PWD/out/blooddocker"
       - name: Reject incomplete metadata on a full private filesystem
