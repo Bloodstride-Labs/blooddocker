@@ -5,7 +5,7 @@ priv fn help() needs { Kernel, std.sys.Stdio, std.sys.ProcSys } {
     say("  bootstrap [IMAGE]                  make a local BusyBox image")
     say("  pull IMAGE[:TAG]                   fetch a public Docker Hub image")
     say("  import ROOTFS TAG [COMMAND...]     import a trusted directory")
-    say("  build -t TAG [CONTEXT]             build a Dockerfile")
+    say("  build -t TAG [--target STAGE] [CONTEXT]")
     say("  images | tag IMAGE TAG | rmi IMAGE")
     say("  create|run [OPTIONS] IMAGE [COMMAND...]")
     say("    --name NAME  -d  --rm  -e K=V  -v VOLUME:/path[:ro]")
@@ -174,8 +174,19 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Kernel, std.sys.Process, std.sys.
     if cmd=="serve" { serve(base)?;return 0 }
     if cmd=="run" || cmd=="create" { return options(base,args,cmd=="run")? }
     if cmd=="build" {
-        check((args.len()==3 || args.len()==4) && args[1]=="-t","build -t TAG [CONTEXT]")?
-        build_image(base,require_arg(args,3) ?? ".",args[2])?
+        let tag=""
+        let wanted=""
+        let index=1u64
+        while index<args.len() && args[index].starts_with("-") {
+            let value=require_arg(args,index+1)?
+            if args[index]=="-t" && tag.is_empty() { tag=value.clone() }
+            else if args[index]=="--target" && wanted.is_empty() { wanted=checked(value)? }
+            else { fail problem("unknown or repeated build flag") }
+            index+=2
+        }
+        check(!tag.is_empty() && args.len()<=index+1,"build -t TAG [--target STAGE] [CONTEXT]")?
+        let root=require_arg(args,index) ?? "."
+        build_image(base,BuildRequest { root,tag,target:wanted })?
         return 0
     }
     if cmd=="volume" { volume(base,args)?;return 0 }

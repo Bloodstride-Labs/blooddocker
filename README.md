@@ -16,6 +16,20 @@
 
 > **Use a disposable Linux VM with trusted inputs.** Blooddocker requires root in the VM. Read [SECURITY.md](SECURITY.md) before running it. Treat control-socket access as root access. This project is independent of Docker, Inc.
 
+## Install on Ubuntu 24.04
+
+Download `blooddocker-linux-amd64` from a successful [main branch build](https://github.com/Bloodstride-Labs/blooddocker/actions/workflows/verify.yml?query=branch%3Amain). Sign in to GitHub to download the artifact. Extract it inside a **disposable Ubuntu 24.04 x86-64 VM**, then run the following in the extracted directory.
+
+~~~sh
+sha256sum -c SHA256SUMS
+sudo apt install ./blooddocker_0.1.0_amd64.deb
+blooddocker version
+sudo blooddocker bootstrap
+sudo blooddocker run --rm busybox echo hello
+~~~
+
+The package installs the CLI in /usr/bin and the examples in /usr/share/doc/blooddocker/examples. It leaves Docker contexts alone and starts no service. Use `blooddocker` in place of `./out/blooddocker` in the examples below. Skip bootstrap if the store already has the image. Uninstall with `sudo apt remove blooddocker`. Removing the package leaves the container store intact.
+
 ## Build
 
 Use Ubuntu 24.04 x86-64 with a Linux 5.15+ kernel. For Windows use a dedicated Ubuntu WSL2 distribution and keep engine state on its Linux filesystem. For macOS use an x86-64 Linux VM. The repository does not install or manage a desktop VM.
@@ -29,6 +43,7 @@ sudo apt-get install -y build-essential clang lld libseccomp-dev busybox-static 
 sh scripts/compiler.sh
 export PATH="$PWD/build/toolchain:$PATH"
 sh scripts/build.sh
+sh scripts/package.sh  # optional Ubuntu package
 ./out/blooddocker version
 ~~~
 
@@ -53,7 +68,7 @@ sudo ./out/blooddocker run --rm alpine:3.21 cat /etc/alpine-release
 
 ## Run a web service
 
-The [example Dockerfile](examples/web/Dockerfile) copies a page into an image, checks it during the build and runs BusyBox HTTP as a non-root user. The mapping publishes only on host loopback.
+The [example Dockerfile](examples/web/Dockerfile) checks a page in its assets stage, copies the published directory into a clean final stage and runs BusyBox HTTP as a non-root user. The mapping publishes only on host loopback.
 
 ~~~sh
 sudo ./out/blooddocker build -t landing examples/web
@@ -71,6 +86,17 @@ For a second container that needs the same loopback interface, run the following
 ~~~sh
 sudo ./out/blooddocker run --rm --network container:web busybox wget -qO- http://127.0.0.1:8080/
 ~~~
+
+### Multi-stage builds
+
+A stage may start from a local image, a public image, `scratch` or an earlier stage. Use `COPY --from=assets /publish/ .` for named stages or `COPY --from=0 /publish/ .` for the first stage. The source path is relative to that stage's root. The build publishes only the selected stage. To inspect the example before its final stage, run the following in the repository root.
+
+~~~sh
+sudo ./out/blooddocker build --target assets -t page-source examples/web
+sudo ./out/blooddocker run --rm page-source cat /publish/index.html
+~~~
+
+Stages execute in order, up to 64 per file. Use unique stage names beginning with a letter. A target stops the build at the end of the named stage. Only earlier stages may be used as COPY sources. COPY accepts one regular file or directory and requires a fresh destination for each file. Keep the build context small and free of secrets.
 
 ### Multiple services
 
@@ -124,7 +150,7 @@ The HTTP server implements a subset of the [Docker Engine API](https://docs.dock
 | Execution | Run commands in a live container, numeric UID, working directory, environment, read-only root | No user namespace, arbitrary capabilities, privileged mode or GPU access |
 | Resources | cgroup v2 memory, CPU quota and process limits, basic stats | Requires writable delegated controllers. No global resource management. |
 | Images | Bootstrap, import, pull, list, tag, commit, save, load, export, remove | Public Docker Hub Linux amd64 tags. No push, private login, multi-platform selection or incremental pull cache. Load expects the single-layer archive produced by save. |
-| Dockerfile | One FROM stage, COPY, WORKDIR, ENV, USER, RUN, CMD, ENTRYPOINT | No BuildKit, multi-stage builds, build secrets, substitution or .dockerignore. Use a narrow context. |
+| Dockerfile | Multi-stage FROM, --target, COPY --from, WORKDIR, ENV, USER, RUN, CMD, ENTRYPOINT | No BuildKit, layer cache, build secrets, substitution or .dockerignore. Use a narrow context. |
 | Networking | Private loopback, shared container namespace, explicit host mode, loopback TCP publishing | No bridge, NAT, DNS service discovery or UDP forwarding. Default containers have no outgoing internet route. |
 | Storage | Independent filesystem copies and named volumes, read-only mounts, volume ls/create/inspect/rm | No overlay sharing or arbitrary host bind mounts |
 | Projects | Named YAML/JSON services, commands, environment, ports, named volumes, up/ps/down | A subset handled by the Blooddocker CLI. No general Docker Compose plugin compatibility, automatic dependency scheduling or health checks. |
