@@ -189,7 +189,21 @@ test "$(curl --silent --show-error --fail --unix-socket "$sock" http://localhost
 client() {
   timeout -k 2 20 docker --host "unix://$sock" "$@"
 }
-client version --format '{{.Server.Version}}' | grep -q '0.2.0'
+python3 - "$sock" <<'PY'
+import http.client, socket, sys
+conn = http.client.HTTPConnection("localhost", timeout=5)
+conn.sock = socket.socket(socket.AF_UNIX)
+conn.sock.settimeout(5)
+conn.sock.connect(sys.argv[1])
+original = conn.sock
+for path in ["/_ping", "/version", "/containers/json?all=1", "/images/json"]:
+    conn.request("GET", path)
+    response = conn.getresponse()
+    assert response.status == 200 and response.read()
+    assert conn.sock is original
+conn.close()
+PY
+client version --format '{{.Server.Version}}' | grep -q '0.2.1'
 client image ls --format '{{.Repository}}' | grep -q busybox
 test "$(client run --rm docker.io/library/busybox:latest echo normalized)" = normalized
 client create --name batch busybox echo batch-result

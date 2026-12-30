@@ -201,6 +201,11 @@ priv fn pull(base: str, tag: str) needs { Kernel, std.sys.Process, std.sys.Fs, s
     move_to("$stage/oci-manifest","$folder/$key")?
     write("$oci/oci-layout","{\"imageLayoutVersion\":\"1.0.0\"}")?
     write("$oci/index.json","{\"schemaVersion\":2,\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"size\":${text.len()},\"digest\":\"sha256:$key\",\"annotations\":{\"org.opencontainers.image.ref.name\":\"latest\"}}]}")?
+    unpack_oci(base,tag,stage,meta)?
+}
+
+priv fn unpack_oci(base: str, tag: str, stage: str, meta: std.json.Value) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
+    let oci="$stage/oci"
     let _=capture(["/usr/bin/umoci","unpack","--rootless","--image","$oci:latest","$stage/bundle"])?
     let defaults=field(meta,"config")
     let cfg=blank(tag)

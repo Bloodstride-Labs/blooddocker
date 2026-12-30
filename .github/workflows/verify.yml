@@ -22,7 +22,7 @@ jobs:
       - name: Install Linux tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clang lld libseccomp-dev busybox-static iproute2 umoci libarchive-tools jq yq libgtk-3-dev xvfb xauth x11-utils fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends clang lld libseccomp-dev busybox-static iproute2 umoci libarchive-tools jq yq skopeo apache2-utils slirp4netns libgtk-3-dev xvfb xauth x11-utils fonts-dejavu-core
           docker --version
           test -x /usr/bin/yq
       - name: Verify compiler
@@ -37,6 +37,14 @@ jobs:
           sh scripts/desktop.sh
       - name: Check Linux isolation, image operations and Docker CLI interoperability
         run: sudo timeout -k 10 180 bash tests/linux.sh "$PWD/out/blooddocker"
+      - name: Stress concurrent startup, output and removal
+        run: sudo timeout -k 10 180 python3 tests/concurrency.py "$PWD/out/blooddocker"
+      - name: Check dependency order, readiness and bounded probes
+        run: sudo timeout -k 10 90 bash tests/readiness.sh "$PWD/out/blooddocker"
+      - name: Verify a private TLS registry on loopback
+        run: |
+          (cd "$RUNNER_TEMP" && apt-get download docker-registry && dpkg-deb -x docker-registry_*.deb registry)
+          sudo timeout -k 10 120 bash tests/private-registry.sh "$PWD/out/blooddocker" "$RUNNER_TEMP/registry/usr/bin/docker-registry"
       - name: Verify the sample project
         run: |
           sudo dpkg -i out/blooddocker_*_amd64.deb out/blooddocker-desktop_*_amd64.deb
@@ -45,7 +53,13 @@ jobs:
           sudo timeout -k 10 90 bash "$GITHUB_WORKSPACE/tests/example.sh" /usr/bin/blooddocker
       - name: Check Docker Hub from a disposable store
         if: github.event_name == 'workflow_dispatch' && inputs.registry
-        run: sudo timeout -k 10 180 bash tests/registry.sh "$PWD/out/blooddocker"
+        run: |
+          sudo timeout -k 10 180 bash tests/registry.sh "$PWD/out/blooddocker"
+          if [ -c /dev/net/tun ]; then
+            sudo timeout -k 10 60 bash tests/egress.sh "$PWD/out/blooddocker"
+          else
+            echo "No TUN device on runner. User-mode network test skipped."
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: blooddocker-linux-amd64

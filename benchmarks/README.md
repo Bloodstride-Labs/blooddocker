@@ -8,13 +8,13 @@ Blooddocker and Podman used their own CLIs. Docker Engine and Kiri used Docker C
 
 | Engine | Run true | Write 1 MiB | Exec echo |
 | --- | ---: | ---: | ---: |
-| Blooddocker 0.2.0 | 14.92 / 19.46 | 18.39 / 27.14 | 3.76 / 7.33 |
-| Docker | 267.49 / 326.95 | 250.86 / 327.52 | 107.53 / 136.35 |
-| Podman | 217.14 / 256.09 | 206.31 / 261.89 | 157.98 / 208.27 |
-| Kiri | 41.73 / 52.98 | 45.32 / 58.72 | 31.74 / 41.81 |
-| Blooddocker 0.1.0 | 56.18 / 67.30 | 54.05 / 71.59 | 17.07 / 25.91 |
+| Blooddocker 0.2.1 | 13.29 / 22.23 | 18.56 / 26.93 | 2.95 / 4.19 |
+| Docker | 249.34 / 308.88 | 251.08 / 316.65 | 85.74 / 109.63 |
+| Podman | 204.23 / 219.26 | 211.22 / 261.18 | 151.92 / 171.86 |
+| Kiri | 39.81 / 53.17 | 47.27 / 66.76 | 24.08 / 28.78 |
+| Blooddocker 0.1.0 | 51.47 / 60.40 | 53.56 / 68.95 | 12.21 / 20.23 |
 
-[Raw samples](wsl2.json). The native Blooddocker workflow had the lowest median for all three workloads in this run. Its process startup time includes less client work than a Docker CLI invocation.
+[Raw samples](v021.json). The native Blooddocker workflow had the lowest median for all three workloads in this run. Its process startup time includes less client work than a Docker CLI invocation.
 
 ## What happens when every engine uses the same client?
 
@@ -22,16 +22,18 @@ Docker CLI 29.1.3 ran the timed operations for all four engines. Podman used its
 
 | Engine | Run true | Write 1 MiB | Exec echo |
 | --- | ---: | ---: | ---: |
-| Blooddocker 0.2.0 | 48.81 / 73.42 | 52.75 / 81.84 | 25.02 / 33.71 |
-| Docker | 292.19 / 364.88 | 277.82 / 367.40 | 87.09 / 101.29 |
-| Podman | 347.86 / 378.49 | 348.37 / 387.78 | 104.09 / 114.55 |
-| Kiri | 44.16 / 57.35 | 49.93 / 74.41 | 23.35 / 31.91 |
+| Blooddocker 0.2.1 | 42.52 / 61.03 | 48.26 / 76.86 | 25.87 / 30.89 |
+| Docker | 251.87 / 345.37 | 262.55 / 358.37 | 89.22 / 111.36 |
+| Podman | 340.63 / 383.14 | 338.55 / 383.67 | 108.64 / 132.37 |
+| Kiri | 40.98 / 55.58 | 46.84 / 67.20 | 25.81 / 39.21 |
 
-[Raw samples](shared-wsl2.json). Kiri had the lowest median in each shared-client case. Even with the same client, the results include connection handling and the entire lifecycle. They do not isolate the kernel or predict application throughput.
+[Raw samples](shared-v021.json). Kiri had the lowest median in each shared-client case. Even with the same client, the results include connection handling and the entire lifecycle. They do not isolate the kernel or predict application throughput.
+
+[Earlier 0.2.0 native samples](wsl2.json) · [Earlier 0.2.0 shared-client samples](shared-wsl2.json)
 
 ## Reproduce
 
-The run used Ubuntu 24.04 userspace under WSL2, Linux 6.18.33.2, Docker Engine 29.1.3 with overlay2, Podman 4.9.3 with crun and overlay, and Kiri 0.3.0 reporting API 1.47. Docker Engine used a dedicated data root without a bridge. The WSL kernel and storage were shared. The local engines and Kiri had separate data stores and different existing state. No CPU pinning or dedicated physical host was used.
+The timed binary corresponds to the container execution code at 0bdefa4, before adding the optional private transfer commands. The run used Ubuntu 24.04 userspace under WSL2, Linux 6.18.33.2, Docker Engine 29.1.3 with overlay2, Podman 4.9.3 with crun and overlay, and Kiri 0.3.0 reporting API 1.47. Docker Engine used a dedicated data root without a bridge. The WSL kernel and storage were shared. The local engines and Kiri had separate data stores and different existing state. No CPU pinning or dedicated physical host was used.
 
 Use a disposable Linux environment. The harness creates random temporary image names and removes the test workloads and images. It requires explicit Docker and Kiri socket paths. Adjust these examples to the sockets in your VM.
 

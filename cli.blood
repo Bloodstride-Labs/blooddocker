@@ -1,22 +1,24 @@
 namespace blooddocker
 
 priv fn help() needs { Kernel, std.sys.Stdio, std.sys.ProcSys } {
-    say("blooddocker 0.2.0  |  Linux container engine")
+    say("blooddocker 0.2.1  |  Linux container engine")
     say("  bootstrap [IMAGE]                  make a local BusyBox image")
     say("  pull IMAGE[:TAG]                   fetch a public Docker Hub image")
+    say("  login HOST --username USER --password-stdin | logout HOST")
+    say("  fetch HOST/REPO:TAG LOCAL | push LOCAL HOST/REPO:TAG")
     say("  import ROOTFS TAG [COMMAND...]     import a trusted directory")
     say("  build -t TAG [--target STAGE] [CONTEXT]")
     say("  images | tag IMAGE TAG | rmi IMAGE")
     say("  create|run [OPTIONS] IMAGE [COMMAND...]")
     say("    --name NAME  -d  --rm  --pull=never  -e K=V  -v VOLUME:/path[:ro]")
-    say("    -p HOST:PORT  --network none|host|container:NAME  -w /dir  --user UID  --read-only")
+    say("    -p HOST:PORT  --network none|slirp|host|container:NAME  -w /dir  --user UID  --read-only")
     say("    --cpus N  --memory BYTES  --pids-limit N  --entrypoint PATH")
     say("  ps [-a] | stats NAME | port NAME | inspect NAME | logs [--tail N] NAME | wait NAME")
     say("  start|stop|restart|kill|pause|unpause|rm NAME")
     say("  exec NAME COMMAND... | commit NAME IMAGE | export NAME TAR")
     say("  volume create|inspect|rm NAME | volume ls")
     say("  save -o FILE IMAGE | load -i FILE")
-    say("  compose [-f FILE] up|down|ps|config")
+    say("  compose [-f FILE] up [--wait]|down|ps|config")
     say("  serve                              listen on a local Unix socket")
 }
 
@@ -39,6 +41,7 @@ priv fn prepare(base: str, name: str, cfg: Config, transient: bool) needs { Kern
     let tmp=stage_dir(base)?
     defer discard(tmp)
     check(!exists(dir),"container already exists: $name")?
+    let unique=new_id()?
     if transient && !base.contains(",") && !base.contains(":") && !base.contains("\\") {
         fresh("$tmp/rootfs")?
         fresh("$tmp/upper")?
@@ -56,14 +59,17 @@ priv fn prepare(base: str, name: str, cfg: Config, transient: bool) needs { Kern
         fresh("$tmp/work")?
         temporary("$tmp/lower",read("$src/id")?)?
         temporary("$tmp/config.json",std.json.encode(cfg))?
-        temporary("$tmp/id",new_id()?)?
+        temporary("$tmp/id",unique)?
         temporary("$tmp/created","${Kernel.now(0)}")?
     } else {
         copy_tree("$src/rootfs","$tmp/rootfs")?
         write("$tmp/config.json",std.json.encode(cfg))?
-        write("$tmp/id",new_id()?)?
+        write("$tmp/id",unique)?
         write("$tmp/created","${Kernel.now(0)}")?
     }
+    let lookup="$base/by-id/$unique"
+    temporary(lookup,name)?
+    errdefer { std.sys.Fs.remove(lookup) ?? () }
     move_to(tmp,dir)?
 }
 
@@ -88,6 +94,7 @@ priv fn erase(base: str, dir: str) needs { Kernel, std.sys.Fs, std.sys.ProcSys }
     defer discard(trash)
     let id=resource_id(dir)?
     move_to(dir,"$trash/container")?
+    std.sys.Fs.remove("$base/by-id/$id") ?? ()
     discard("$base/tmp/exec-${id[0..32]}")
     remove("$trash/container")?
 }
@@ -174,7 +181,12 @@ priv fn volume(base: str,args: Vec<str>) needs { Kernel, std.sys.Fs, std.sys.Std
     else if op=="rm" {
         check(exists(path),"no such volume")?
         for c in directories("$base/containers")? {
-            let cfg=load("$base/containers/$c/config.json")?
+            let cfg=try { load("$base/containers/$c/config.json")? } catch {
+                Problem { message } => {
+                    if !exists("$base/containers/$c") { continue }
+                    fail problem(message)
+                }
+            }
             for item in cfg.mounts {
                 check(!item.starts_with("$name:"),"volume referenced by $c")?
             }
@@ -186,9 +198,13 @@ priv fn volume(base: str,args: Vec<str>) needs { Kernel, std.sys.Fs, std.sys.Std
 
 priv fn dispatch(args: Vec<str>) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Problem } {
     if args.len()==0 || args[0]=="help" || args[0]=="--help" { help(); return 0 }
-    if args[0]=="version" || args[0]=="--version" { say("blooddocker 0.2.0"); return 0 }
+    if args[0]=="version" || args[0]=="--version" { say("blooddocker 0.2.1"); return 0 }
     let base=setup()?
     let cmd=args[0]
+    if cmd=="login" || cmd=="logout" || cmd=="push" || cmd=="fetch" {
+        registry_command(base,args)?
+        return 0
+    }
     if cmd=="compose" { compose(base,args)?;return 0 }
     if cmd=="save" {
         check(args.len()==4 && args[1]=="-o","save -o FILE IMAGE")?
@@ -237,7 +253,12 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Kernel, std.sys.Process, std.sys.
             let d=container(base,n)?
             let pid=running(d)
             if all || pid>0 {
-                let cfg=load("$d/config.json")?
+                let cfg=try { load("$d/config.json")? } catch {
+                    Problem { message } => {
+                        if !exists(d) { continue }
+                        fail problem(message)
+                    }
+                }
                 say("$n\t${cfg.image}\t${status(d)}\t$pid")
             }
         }
