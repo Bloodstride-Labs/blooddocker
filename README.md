@@ -10,7 +10,7 @@
   <a href="https://github.com/Bloodstride-Labs/blooddocker/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-b2142a" alt="MIT"></a>
 </p>
 
-**Experimental 0.5.3 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
+**Experimental 0.5.4 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
 
 [Rootless](#rootless-mode) · [Desktop](#desktop) · [Timings](benchmarks/README.md) · [Build](#build) · [Try it offline](#try-it-offline) · [Run a web service](#run-a-web-service) · [Use the Docker CLI](#use-the-docker-cli) · [Compatibility](#compatibility) · [Contribute](CONTRIBUTING.md)
 
@@ -22,7 +22,7 @@ Download `blooddocker-linux-amd64` from a successful [main branch build](https:/
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./blooddocker_0.5.3_amd64.deb
+sudo apt install ./blooddocker_0.5.4_amd64.deb
 blooddocker version
 sudo blooddocker bootstrap
 sudo blooddocker run --rm busybox echo hello
@@ -54,7 +54,7 @@ docker --host "unix://$HOME/.local/share/blooddocker/engine.sock" run --rm busyb
 
 The default user store is ~/.local/share/blooddocker. Select another private absolute directory with BLOODDOCKER_ROOT before starting the launcher. For a series of related native commands, use `blooddocker rootless shell` and run the normal CLI inside that shell. A separate rootless invocation enters a new user namespace. Use one shell or one API server for detached workloads, exec and shared network namespaces. Stop those workloads before closing the session.
 
-The [rootless tests](tests/rootless.sh) cover an offline BusyBox image, UID and GID mapping, PID 1, dropped capabilities, a read-only root, volume persistence and the Docker client. The [guest test](tests/rootless-vm.sh) boots an isolated Linux kernel in QEMU without a network adapter or host disk. It assigns test-only subordinate ranges in the guest and runs the checks under UID 1000. It exercises the filesystem copy fallback when OverlayFS is unavailable. Rootless resource limits need delegated cgroup controllers and are not covered by that check.
+The [rootless tests](tests/rootless.sh) cover an offline BusyBox image, UID and GID mapping, PID 1, dropped capabilities, a read-only root, volume persistence and the Docker client. The [guest test](tests/rootless-vm.sh) boots an isolated Linux kernel in QEMU without a network adapter or host disk. It assigns test-only subordinate ranges in the guest and runs the checks under UID 1000. It exercises the filesystem copy fallback when OverlayFS is unavailable. Rootless resource limits need delegated cgroup controllers. The additional --delegated guest verifies the limits, an enforced PID denial, cleanup and loss of controller and ID mapping privileges. See [the client and isolation matrix](COMPATIBILITY.md).
 
 ## Monitor service health
 
@@ -157,7 +157,7 @@ The exec difference was small and the older Blooddocker release had a lower exec
 Install the optional GTK 3 package alongside the CLI in a disposable Ubuntu graphical VM or Ubuntu WSL2 with WSLg. Start the desktop as your ordinary login. A terminal asks sudo for a short-lived authorization to run engine commands. The GUI uses the default local store. The package does not create a VM, start a background service or change Docker contexts.
 
 ~~~sh
-sudo apt install ./blooddocker_0.5.3_amd64.deb ./blooddocker-desktop_0.5.3_amd64.deb
+sudo apt install ./blooddocker_0.5.4_amd64.deb ./blooddocker-desktop_0.5.4_amd64.deb
 blooddocker-desktop
 ~~~
 
@@ -317,6 +317,8 @@ sudo docker --host unix:///var/lib/blooddocker/engine.sock run --rm hello-world
 The local API uses a bounded worker pool. A cleanup process checks the private execution cache about every 10 seconds. Expect completed command details to remain available for at least 30 seconds, and unstarted requests for about five minutes. A removed container loses its execution history immediately. A lookup for an expired request returns HTTP 404. This is temporary state and does not replace application logs. [Worker tests](tests/workers.py) exercise recovery, stale commands and connection recycling. [Service execution tests](tests/service_exec.py) cover overlapping commands, large output and isolation. The HTTP server implements a subset of the [Docker Engine API](https://docs.docker.com/reference/api/engine/version/v1.47/). Its version response supports client negotiation. The compatibility suite uses an isolated local socket for every client operation.
 
 ## Compatibility
+
+[Blooddocker 0.5.4 client and isolation matrix](COMPATIBILITY.md) lists the tested Docker CLI and Python SDK versions, API selection, unsupported requests and exact checks.
 
 | Area | Implemented | Current limits |
 | --- | --- | --- |
