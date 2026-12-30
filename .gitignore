@@ -1,0 +1,10 @@
+/blooddocker
+/blooddocker-*
+/.blood/
+/out/
+/build/
+*.o
+*.tar
+*.tar.gz
+.env
+.DS_Store

@@ -1,2 +1,151 @@
-# blooddocker
-An independent Linux container engine written in Blood. Local images, isolated processes and a Docker-compatible workflow.
+<p align="center">
+  <img src="brand/blooddocker.png" width="200" alt="Blooddocker red cargo whale with a blood-drop tail">
+</p>
+
+<h1 align="center">blooddocker</h1>
+<p align="center">Build a filesystem, run it in Linux namespaces and talk to the engine from your Docker CLI.</p>
+
+<p align="center">
+  <a href="https://github.com/Bloodstride-Labs/blooddocker/actions/workflows/verify.yml"><img src="https://github.com/Bloodstride-Labs/blooddocker/actions/workflows/verify.yml/badge.svg" alt="Linux engine checks"></a>
+  <a href="https://github.com/Bloodstride-Labs/blooddocker/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-b2142a" alt="MIT"></a>
+</p>
+
+**Experimental 0.1.0 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
+
+[Build](#build) · [Try it offline](#try-it-offline) · [Run a web service](#run-a-web-service) · [Use the Docker CLI](#use-the-docker-cli) · [Compatibility](#compatibility) · [Contribute](CONTRIBUTING.md)
+
+> **Use a disposable Linux VM with trusted inputs.** Blooddocker requires root in the VM. Read [SECURITY.md](SECURITY.md) before running it. Treat control-socket access as root access. This project is independent of Docker, Inc.
+
+## Build
+
+Use Ubuntu 24.04 x86-64 with a Linux 5.15+ kernel. For Windows use a dedicated Ubuntu WSL2 distribution and keep engine state on its Linux filesystem. For macOS use an x86-64 Linux VM. The repository does not install or manage a desktop VM.
+
+~~~sh
+git clone https://github.com/Bloodstride-Labs/blooddocker.git
+cd blooddocker
+sudo apt-get update
+sudo apt-get install -y build-essential clang lld libseccomp-dev busybox-static \
+  iproute2 libarchive-tools umoci jq yq curl ca-certificates python3
+sh scripts/compiler.sh
+export PATH="$PWD/build/toolchain:$PATH"
+sh scripts/build.sh
+./out/blooddocker version
+~~~
+
+The compiler script checks the release digest before unpacking it. The build writes the executable and checksum under out/. The distro's jq-based yq is used for YAML. JSON Compose files require no YAML converter.
+
+## Try it offline
+
+The default store is /var/lib/blooddocker. It must be root-owned and private. The bootstrap command copies the host's static BusyBox executable into a local image and installs its applet links. Run bootstrap once per store.
+
+~~~sh
+sudo ./out/blooddocker bootstrap
+sudo ./out/blooddocker run --rm --name demo busybox sh -c 'hostname; id; ps'
+sudo ./out/blooddocker run --rm --read-only --user 1001 busybox id
+~~~
+
+The first command inside the container prints its own hostname, demo. Try a public registry image when online.
+
+~~~sh
+sudo ./out/blooddocker pull alpine:3.21
+sudo ./out/blooddocker run --rm alpine:3.21 cat /etc/alpine-release
+~~~
+
+## Run a web service
+
+The [example Dockerfile](examples/web/Dockerfile) copies a page into an image, checks it during the build and runs BusyBox HTTP as a non-root user. The mapping publishes only on host loopback.
+
+~~~sh
+sudo ./out/blooddocker build -t landing examples/web
+sudo ./out/blooddocker run -d --name web -p 18080:8080 landing
+curl http://127.0.0.1:18080/
+sudo ./out/blooddocker exec web id
+sudo ./out/blooddocker stats web
+sudo ./out/blooddocker port web
+sudo ./out/blooddocker stop web
+sudo ./out/blooddocker rm web
+~~~
+
+For a second container that needs the same loopback interface, run the following while web is running.
+
+~~~sh
+sudo ./out/blooddocker run --rm --network container:web busybox wget -qO- http://127.0.0.1:8080/
+~~~
+
+### Multiple services
+
+After removing the standalone web container, start the [sample project](examples/compose.yaml). Its separate counter service records each start in a named volume.
+
+~~~sh
+sudo ./out/blooddocker compose -f examples/compose.yaml up
+sudo ./out/blooddocker compose -f examples/compose.yaml ps
+sudo ./out/blooddocker exec demo-counter cat /data/starts
+sudo ./out/blooddocker compose -f examples/compose.yaml down
+sudo ./out/blooddocker volume ls
+~~~
+
+Project names prefix container names. Volume names are store-wide and survive down. Recreate the project to pick up configuration changes. If a service fails halfway through startup, inspect the logs and run down with the same file to remove the project's containers.
+
+### Retain an image
+
+~~~sh
+sudo ./out/blooddocker run --name notes busybox sh -c 'echo hi > /message'
+sudo ./out/blooddocker commit notes snapshot:v1
+sudo ./out/blooddocker run --rm snapshot:v1 cat /message
+sudo ./out/blooddocker save -o snapshot.tar snapshot:v1
+sudo ./out/blooddocker rm notes
+~~~
+
+Use a fresh destination. Restore an archive into a store without the existing tag using `blooddocker load -i snapshot.tar`. Use `export NAME FILE` for a root filesystem tarball or `import DIRECTORY IMAGE [COMMAND...]` for a trusted filesystem directory.
+
+## Use the Docker CLI
+
+In one terminal run the optional local server.
+
+~~~sh
+sudo ./out/blooddocker serve
+~~~
+
+In another terminal point the stock client explicitly at the private socket. The example assumes the default store and an existing BusyBox image. It does not change Docker contexts or touch /var/run/docker.sock.
+
+~~~sh
+sudo docker --host unix:///var/lib/blooddocker/engine.sock version
+sudo docker --host unix:///var/lib/blooddocker/engine.sock run --rm busybox echo hello
+sudo docker --host unix:///var/lib/blooddocker/engine.sock ps -a
+~~~
+
+The HTTP server implements a subset of the [Docker Engine API](https://docs.docker.com/reference/api/engine/version/v1.47/). Its version response supports client negotiation. The compatibility suite uses an isolated local socket for every client operation.
+
+## Compatibility
+
+| Area | Implemented | Current limits |
+| --- | --- | --- |
+| Lifecycle | create, foreground and detached run, start, stop, restart, kill, pause, unpause, wait, inspect, ps, logs, rm | No interactive PTY or restart policies. Pause sends a signal to PID 1. Detached logs combine output streams. |
+| Execution | Run commands in a live container, numeric UID, working directory, environment, read-only root | No user namespace, arbitrary capabilities, privileged mode or GPU access |
+| Resources | cgroup v2 memory, CPU quota and process limits, basic stats | Requires writable delegated controllers. No global resource management. |
+| Images | Bootstrap, import, pull, list, tag, commit, save, load, export, remove | Public Docker Hub Linux amd64 tags. No push, private login, multi-platform selection or incremental pull cache. Load expects the single-layer archive produced by save. |
+| Dockerfile | One FROM stage, COPY, WORKDIR, ENV, USER, RUN, CMD, ENTRYPOINT | No BuildKit, multi-stage builds, build secrets, substitution or .dockerignore. Use a narrow context. |
+| Networking | Private loopback, shared container namespace, explicit host mode, loopback TCP publishing | No bridge, NAT, DNS service discovery or UDP forwarding. Default containers have no outgoing internet route. |
+| Storage | Independent filesystem copies and named volumes, read-only mounts, volume ls/create/inspect/rm | No overlay sharing or arbitrary host bind mounts |
+| Projects | Named YAML/JSON services, commands, environment, ports, named volumes, up/ps/down | A subset handled by the Blooddocker CLI. No general Docker Compose plugin compatibility, automatic dependency scheduling or health checks. |
+| Docker client | Ping, version, info, image listing, create/start, non-interactive run, wait, logs, inspect, exec, basic volumes and removal | No events, streaming stats, interactive attach, full filtering or remote daemon transport |
+
+Use `--memory 64m --cpus 0.5 --pids-limit 32` before the image name to apply resource limits. Use `--network host` only for trusted processes that explicitly need host networking. The server and CLI must use the same BLOODDOCKER_ROOT if you select a custom store.
+
+## How it works
+
+- [Runtime](runtime.blood) creates a private mount tree, changes root and drops capabilities before exec. A supervisor records the process start time and exit status. A pipe gates startup until resource controls have been applied.
+- [Networking](network.blood) opens loopback listeners and forwards connections into the new network namespace. [Storage](images.blood) uses ordinary Linux filesystem tools for copies, curl for HTTPS and umoci to apply verified OCI layers. [Archive handling](archive.blood) uses tar and bsdtar.
+- [Build](build.blood) and [Compose](compose.blood) interpret the supported instructions. [The local API](api.blood) accepts bounded HTTP messages on a Unix socket. [The CLI](cli.blood) can also operate on the same store without a server.
+
+## Verification
+
+Run [the integration tests](tests/linux.sh) in a disposable Linux VM. Install a Docker CLI for the compatibility checks. Test inputs are generated locally. The separate [registry check](tests/registry.sh) needs internet access.
+
+~~~sh
+sudo bash tests/linux.sh "$PWD/out/blooddocker"
+sudo bash tests/example.sh "$PWD/out/blooddocker"
+sudo bash tests/registry.sh "$PWD/out/blooddocker"
+~~~
+
+See [CI runs](https://github.com/Bloodstride-Labs/blooddocker/actions) and [contribution instructions](CONTRIBUTING.md).

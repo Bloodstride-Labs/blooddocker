@@ -1,0 +1,240 @@
+namespace blooddocker
+
+extern service Kernel {
+    fn rmdir(@ptr path: [u8]) -> i32 = "rmdir"
+    fn fcd(fd: i32) -> i32 = "fchdir"
+    fn read_fd(fd: i32, @ptr mut buffer: [u8], size: u64) -> i64 = "read"
+    fn write_fd(fd: i32, @ptr buffer: [u8], size: u64) -> i64 = "write"
+    fn pipe(@ptr mut fds: [i32], flags: i32) -> i32 = "pipe2"
+    fn sc_init(action: u32) -> u64 = "seccomp_init"
+    fn sc_lookup(@ptr name: [u8]) -> i32 = "seccomp_syscall_resolve_name"
+    fn sc_rule(ctx: u64, action: u32, nr: i32, count: u32) -> i32 = "seccomp_rule_add"
+    fn sc_load(ctx: u64) -> i32 = "seccomp_load"
+    fn sc_release(ctx: u64) = "seccomp_release"
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen"
+    fn set_option(fd: i32, level: i32, option: i32, @ptr data: [i32], len: u32) -> i32 = "setsockopt"
+    fn bind(fd: i32, @ptr address: [u8], len: u32) -> i32 = "bind"
+    fn socket(domain: i32, ty: i32, protocol: i32) -> i32 = "socket"
+    fn accept(fd: i32, addr: u64, len: u64, flags: i32) -> i32 = "accept4"
+    fn connect(fd: i32, @ptr address: [u8], len: u32) -> i32 = "connect"
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
+    fn ignore(sig: i32, handler: u64) -> u64 = "signal"
+    fn now(null_ptr: u64) -> i64 = "time"
+    fn uid() -> u32 = "getuid"
+    fn fork() -> i32 = "fork"
+    fn halt(code: i32) = "_exit"
+    fn open(@ptr path: [u8], flags: i32, mode: u32) -> i32 = "open"
+    fn close(fd: i32) -> i32 = "close"
+    fn lock(fd: i32, mode: i32) -> i32 = "flock"
+    fn mask(mode: u32) -> u32 = "umask"
+    fn sleep(us: u32) -> i32 = "usleep"
+    fn wait(pid: i32, @ptr mut state: [i32], flags: i32) -> i32 = "waitpid"
+    fn redirect(fd: i32, dest: i32) -> i32 = "dup2"
+    fn session() -> i32 = "setsid"
+    fn unshare(flags: i32) -> i32 = "unshare"
+    fn mount(@ptr source: [u8], @ptr dest: [u8], @ptr fs: [u8], flags: u64, @ptr data: [u8]) -> i32 = "mount"
+    fn hostname(@ptr name: [u8], len: u64) -> i32 = "sethostname"
+    fn cd(@ptr path: [u8]) -> i32 = "chdir"
+    fn root(@ptr path: [u8]) -> i32 = "chroot"
+    fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl"
+    fn user(id: u32) -> i32 = "setuid"
+    fn group(id: u32) -> i32 = "setgid"
+    fn clear_groups(n: u64, p: u64) -> i32 = "setgroups"
+    fn pidfd(pid: i32, flags: u32) -> i32 = "pidfd_open"
+    fn send_signal(fd: i32, sig: i32, info: u64, flags: u32) -> i32 = "pidfd_send_signal"
+    fn close_range(first: u32, last: u32, flags: u32) -> i32 = "close_range"
+    fn enter(fd: i32, kind: i32) -> i32 = "setns"
+}
+
+struct Problem { message: str }
+priv fn problem(s: str) -> Problem { Problem { message: s.clone() } }
+priv fn check(ok: bool, msg: str) fails { Problem } {
+    if !ok { fail problem(msg) }
+}
+priv fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$text\n") ?? ()
+}
+
+priv fn invoke(args: Vec<str>, live: bool) -> std.sys.Output needs { Kernel, std.sys.Process, std.sys.ProcSys } fails { Problem } {
+    let c = std.sys.command(args[0])
+    for i in 1..args.len() { std.sys.arg(mut c,args[i]) }
+    if live {
+        c.stdout = .Inherit
+        c.stderr = .Inherit
+    }
+    try { std.sys.Process.run_status(c)? } catch {
+        _ => fail problem("could not start ${args[0]}")
+    }
+}
+
+priv fn capture(args: Vec<str>) -> str needs { Kernel, std.sys.Process, std.sys.ProcSys } fails { Problem } {
+    let r = invoke(args,false)?
+    match r.status {
+        .Code(code) => { if code != 0 { fail problem("${args[0]} failed: ${r.stderr.trim()}") } },
+        _ => fail problem("subprocess interrupted")
+    }
+    r.stdout.trim()
+}
+
+priv fn exists(path: str) -> bool needs { Kernel, std.sys.Fs, std.sys.ProcSys } { std.sys.Fs.exists(path) ?? false }
+priv fn read(path: str) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => fail problem("cannot read $path") }
+}
+priv fn write(path: str, data: str) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(data))? } catch { _ => fail problem("cannot write $path") }
+}
+priv fn mkdir(path: str) needs { Kernel, std.sys.Process, std.sys.ProcSys } fails { Problem } {
+    let _ = capture(["/usr/bin/mkdir","-p","--",path.clone()])?
+}
+
+@derive(std.Json)
+struct Config {
+    image: str
+    cmd: Vec<str>
+    env: Vec<str>
+    entry: Vec<str>
+    cwd: str
+    net: str
+    mounts: Vec<str>
+    ports: Vec<str>
+    uid: u32
+    cpu_quota: u64
+    memory: u64
+    pids: u64
+    readonly: bool
+}
+
+priv fn blank(image: str) -> Config {
+    Config { image:image.clone(), cmd:[], entry:[], env:["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","HOME=/"], cwd:"/", net:"none", mounts:[], ports:[], uid:0, cpu_quota:0, memory:0, pids:0, readonly:false }
+}
+
+priv fn load(path: str) -> Config needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let content = read(path)?
+    try { std.json.decode<Config>(content)? } catch { _ => fail problem("bad configuration $path") }
+}
+
+priv fn z(text: str) -> Vec<u8> {
+    let data = std.bytes.of_str(text)
+    data.push(0)
+    data
+}
+
+priv fn clean(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i)<32 || text.byte(i)==127 { return false } }
+    true
+}
+
+priv fn valid(name: str) -> bool {
+    if name.len()==0 || name.len()>128 { return false }
+    for i in 0..name.len() {
+        let c=name.byte(i)
+        if (c>=48 && c<=57)||(c>=65 && c<=90)||(c>=97 && c<=122) { continue }
+        if i==0 || (c!=45 && c!=46 && c!=95) { return false }
+    }
+    true
+}
+
+priv fn checked(name: str) -> str fails { Problem } {
+    check(valid(name),"invalid resource name: $name")?
+    name.clone()
+}
+
+priv fn image_key(image: str) -> str fails { Problem } {
+    check(image.len()>0 && image.len()<=180,"invalid image name")?
+    let key = ""
+    for i in 0..image.len() {
+        let c=image.byte(i)
+        if c==47 { key.push("+") }
+        else if c==58 { key.push("=") }
+        else {
+            check((c>=48&&c<=57)||(c>=65&&c<=90)||(c>=97&&c<=122)||(i>0&&(c==46||c==95||c==45)),"invalid image reference")?
+            key.push(image[i..i+1])
+        }
+    }
+    if !key.contains("=") { key.push("=latest") }
+    key
+}
+
+priv fn image_dir(base: str, tag: str) -> str fails { Problem } {
+    let key=image_key(tag)?
+    "$base/images/$key"
+}
+
+priv fn container(base: str, name: str) -> str fails { Problem } {
+    let key=checked(name)?
+    "$base/containers/$key"
+}
+
+priv fn require_arg(args: Vec<str>, at: u64) -> str fails { Problem } {
+    check(at<args.len(),"missing argument")?
+    args[at].clone()
+}
+
+priv fn rest(args: Vec<str>, begin: u64) -> Vec<str> {
+    let out=Vec.new<str>()
+    for i in begin..args.len() { out.push(args[i].clone()) }
+    out
+}
+
+priv fn number(s: str) -> u64 fails { Problem } {
+    try { std.text.parse_u64(s)? } catch { _ => fail problem("expected an unsigned integer: $s") }
+}
+
+priv fn directories(path: str) -> Vec<str> needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let items=try { std.sys.Fs.list(path)? } catch { _ => fail problem("cannot list $path") }
+    let names=Vec.new<str>()
+    for item in items {
+        if item.kind is .Dir && !item.name.starts_with(".") { names.push(item.name.clone()) }
+    }
+    names.sort()
+    names
+}
+
+priv fn remove(path: str) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    try { std.sys.Fs.remove_tree(path)? } catch { _ => fail problem("cannot remove $path") }
+}
+
+priv fn move_to(src: str, dst: str) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    try { std.sys.Fs.rename(src,dst)? } catch { _ => fail problem("cannot rename $src to $dst") }
+}
+
+priv fn atomic(path: str, data: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    let tmp="$path.tmp-${std.sys.Process.pid()}"
+    write(tmp,data)?
+    move_to(tmp,path)?
+}
+
+priv fn fresh(path: str) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    try { std.sys.Fs.create_dir_mode(path,448)? } catch { _ => fail problem("already exists or unavailable: $path") }
+}
+
+priv fn discard(path: str) needs { Kernel, std.sys.Fs, std.sys.ProcSys } { std.sys.Fs.remove_tree(path) ?? () }
+
+priv fn copy_tree(src: str, dst: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    fresh(dst)?
+    let _=capture(["/usr/bin/cp","-a","--reflink=auto","--","$src/.","$dst/"])?
+}
+
+priv fn setup() -> str needs { Kernel, std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { Problem } {
+    check(Kernel.uid()==0,"run as root in a dedicated Linux test VM")?
+    let base=std.os.env("BLOODDOCKER_ROOT") ?? "/var/lib/blooddocker"
+    check(base.starts_with("/") && base.len()>2 && clean(base) && !base.contains("..") && !base.ends_with("/"),"use an absolute private state directory")?
+    let _=Kernel.mask(63)
+    std.sys.Process.ignore_sigpipe()
+    mkdir(base)?
+    check(capture(["/usr/bin/realpath","--",base.clone()])?==base,"state path must be canonical")?
+    check(capture(["/usr/bin/stat","-c","%u:%a","--",base.clone()])?=="0:700","state directory must be owned by root, mode 0700")?
+    for sub in ["containers","images","volumes","tmp"] { mkdir("$base/$sub")? }
+    base
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Kernel, std.sys.ProcSys } {
+        try { dispatch(std.os.args())? } catch {
+            Problem { message } => {
+                std.sys.Stdio.eprintln("blooddocker: $message")
+                125
+            }
+        }
+    }
+}
