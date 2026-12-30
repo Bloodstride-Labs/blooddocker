@@ -204,7 +204,7 @@ priv fn group_setup(pid: i32, cfg: Config) -> str needs { Kernel, std.sys.Fs, st
 priv fn supervise(base: str, dir: str, name: str, cfg: Config, filter: u64, notify: i32) -> u8 needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { Problem } {
     validate_network(cfg)?
     setup_network(base,cfg)?
-    check(Kernel.unshare(0x2c020000)==0,"unshare failed: Linux namespaces required")?
+    check(Kernel.unshare(0x0c020000)==0,"unshare failed: Linux namespaces required")?
     mount_at("none","/","",0x44000,"")?
     // Only --rm workloads use a temporary upper layer. The image is
     // read-locked until the supervisor exits, including the copy fallback.
@@ -219,6 +219,9 @@ priv fn supervise(base: str, dir: str, name: str, cfg: Config, filter: u64, noti
             let _=capture(["/usr/bin/cp","-a","--reflink=auto","--","$src/rootfs/.","$dir/rootfs/"])?
         }
     }
+    // A copy fallback can launch cp. It must not consume PID 1 of
+    // the namespace reserved for the workload.
+    check(Kernel.unshare(0x20000000)==0,"PID namespace creation failed")?
     let handshake=Vec.filled<i32>(2,0)
     check(Kernel.pipe(mut handshake,0x80000)==0,"cannot create exec handshake")?
     let gate=Vec.filled<i32>(2,0)

@@ -10,11 +10,11 @@
   <a href="https://github.com/Bloodstride-Labs/blooddocker/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-b2142a" alt="MIT"></a>
 </p>
 
-**Experimental 0.2.3 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
+**Experimental 0.3.0 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
 
-[Desktop](#desktop) · [Timings](benchmarks/README.md) · [Build](#build) · [Try it offline](#try-it-offline) · [Run a web service](#run-a-web-service) · [Use the Docker CLI](#use-the-docker-cli) · [Compatibility](#compatibility) · [Contribute](CONTRIBUTING.md)
+[Rootless](#rootless-mode) · [Desktop](#desktop) · [Timings](benchmarks/README.md) · [Build](#build) · [Try it offline](#try-it-offline) · [Run a web service](#run-a-web-service) · [Use the Docker CLI](#use-the-docker-cli) · [Compatibility](#compatibility) · [Contribute](CONTRIBUTING.md)
 
-> **Use a disposable Linux VM with trusted inputs.** Blooddocker requires root in the VM. Read [SECURITY.md](SECURITY.md) before running it. Treat control-socket access as root access. This project is independent of Docker, Inc.
+> **Use a disposable Linux VM with trusted inputs.** Select mapped rootless mode or use the privileged engine in the VM. Read [SECURITY.md](SECURITY.md) before running it. Treat control-socket access as full control of the account running the engine. This project is independent of Docker, Inc.
 
 ## Install on Ubuntu 24.04
 
@@ -22,7 +22,7 @@ Download `blooddocker-linux-amd64` from a successful [main branch build](https:/
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./blooddocker_0.2.3_amd64.deb
+sudo apt install ./blooddocker_0.3.0_amd64.deb
 blooddocker version
 sudo blooddocker bootstrap
 sudo blooddocker run --rm busybox echo hello
@@ -30,11 +30,37 @@ sudo blooddocker run --rm busybox echo hello
 
 The package installs the CLI in /usr/bin and the examples in /usr/share/blooddocker/examples. Run the web and Compose commands from /usr/share/blooddocker when using the package. It leaves Docker contexts alone and starts no service. Use `blooddocker` in place of `./out/blooddocker` in the examples below. Skip bootstrap if the store already has the image. Uninstall with `sudo apt remove blooddocker`. Removing the package leaves the container store intact.
 
+## Rootless mode
+
+The launcher runs the Blood engine in a Linux user namespace. Container UID 0 maps to your ordinary account. Numeric users such as 1001 map to its assigned subordinate range. No service, sudo rule, UID assignment or kernel setting is installed by the launcher.
+
+On Ubuntu, install uidmap and util-linux 2.39 or later. Use an account with at least 65,536 assigned subordinate UIDs and GIDs and access to unprivileged user namespaces. The kernel or a distribution policy may deny namespace creation. The launcher exits on failure. It never retries with sudo. Keep the host policy in place and use a supported, disposable VM if necessary.
+
+After installing the package, run as your regular user.
+
+~~~sh
+blooddocker rootless bootstrap
+blooddocker rootless run --rm busybox id
+blooddocker rootless run --rm --user 1001 --read-only busybox id
+blooddocker rootless serve
+~~~
+
+Use a second terminal as the same account to reach the private API.
+
+~~~sh
+docker --host "unix://$HOME/.local/share/blooddocker/engine.sock" version
+docker --host "unix://$HOME/.local/share/blooddocker/engine.sock" run --rm busybox echo hello
+~~~
+
+The default user store is ~/.local/share/blooddocker. Select another private absolute directory with BLOODDOCKER_ROOT before starting the launcher. For a series of related native commands, use `blooddocker rootless shell` and run the normal CLI inside that shell. A separate rootless invocation enters a new user namespace. Use one shell or one API server for detached workloads, exec and shared network namespaces. Stop those workloads before closing the session.
+
+The [rootless tests](tests/rootless.sh) cover an offline BusyBox image, UID and GID mapping, PID 1, dropped capabilities, a read-only root, volume persistence and the Docker client. The [guest test](tests/rootless-vm.sh) boots an isolated Linux kernel in QEMU without a network adapter or host disk. It assigns test-only subordinate ranges in the guest and runs the checks under UID 1000. It exercises the filesystem copy fallback when OverlayFS is unavailable. Rootless resource limits need delegated cgroup controllers and are not covered by that check.
+
 ## Same Docker client
 
-The [same-client report](benchmarks/README.md) compares this build with Kiri and the previous 0.2.1 release on one WSL2 host. Cells show median / p95 in milliseconds for 303 measured commands. Both engines used Docker CLI 29.1.3. Lower values are faster.
+The [same-client report](benchmarks/README.md) compares the privileged 0.2.3 build with Kiri and the previous 0.2.1 release on one WSL2 host. Cells show median / p95 in milliseconds for 303 measured commands. Both engines used Docker CLI 29.1.3. Lower values are faster.
 
-| Workload | Blooddocker 0.2.3 | Kiri 0.3.0 | Blooddocker 0.2.1 | Median reduction vs Kiri | Faster pairs |
+| Workload | Blooddocker 0.3.0 | Kiri 0.3.0 | Blooddocker 0.2.1 | Median reduction vs Kiri | Faster pairs |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Run true | 46.52 / 60.35 | 49.15 / 64.23 | 50.71 / 78.42 | 5.35% | 214 / 303 |
 | Write 1 MiB | 51.43 / 65.01 | 54.46 / 66.66 | 59.97 / 82.35 | 5.56% | 196 / 303 |
@@ -49,9 +75,11 @@ See the [raw results and reproduction steps](benchmarks/README.md) for the three
 Install the optional GTK 3 package alongside the CLI in a disposable Ubuntu graphical VM or Ubuntu WSL2 with WSLg. Start the desktop as your ordinary login. A terminal asks sudo for a short-lived authorization to run engine commands. The GUI uses the default local store. The package does not create a VM, start a background service or change Docker contexts.
 
 ~~~sh
-sudo apt install ./blooddocker_0.2.3_amd64.deb ./blooddocker-desktop_0.2.3_amd64.deb
+sudo apt install ./blooddocker_0.3.0_amd64.deb ./blooddocker-desktop_0.3.0_amd64.deb
 blooddocker-desktop
 ~~~
+
+For an unprivileged desktop, launch `blooddocker-desktop --rootless` after rootless bootstrap. This option uses the user store and skips the sudo prompt. The CLI and server have been exercised in the guest. A graphical session must also allow the mapping helpers.
 
 Select a container to start, stop, restart, pause, resume or view stats and recent logs. Refresh after external changes. The Images and Volumes tabs show local resources. With BusyBox bootstrapped, enter `busybox sleep 300` and choose **Run image**. Arguments are split on spaces, without shell quoting or expansion. This field accepts installed images only. If sudo authorization expires, reopen the terminal launcher. Do not grant permanent passwordless sudo.
 
@@ -211,7 +239,7 @@ The local API uses a bounded worker pool. A cleanup process checks the private e
 | Area | Implemented | Current limits |
 | --- | --- | --- |
 | Lifecycle | create, foreground and detached run, start, stop, restart, kill, pause, unpause, wait, inspect, ps, logs, rm | No interactive PTY or restart policies. Pause sends a signal to PID 1. Detached logs combine output streams. |
-| Execution | Run commands in a live container, numeric UID, working directory, environment, read-only root | No user namespace, arbitrary capabilities, privileged mode or GPU access |
+| Execution | Run commands in a live container, numeric UID, working directory, environment, read-only root | Optional rootless mapping. No arbitrary capabilities, privileged mode or GPU access |
 | Resources | cgroup v2 memory, CPU quota and process limits, basic stats | Requires writable delegated controllers. No global resource management. |
 | Images | Bootstrap, import, pull, list, tag, commit, save, load, export, remove, optional TLS registry login, fetch and push | Linux amd64 tags. No multi-platform selection or incremental pull cache. Load expects the single-layer archive produced by save. |
 | Dockerfile | Multi-stage FROM, --target, COPY --from, WORKDIR, ENV, USER, RUN, CMD, ENTRYPOINT | No BuildKit, layer cache, build secrets, substitution or .dockerignore. Use a narrow context. |
