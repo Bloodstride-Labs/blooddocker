@@ -10,7 +10,7 @@
   <a href="https://github.com/Bloodstride-Labs/blooddocker/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-b2142a" alt="MIT"></a>
 </p>
 
-**Experimental 0.4.0 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
+**Experimental 0.5.0 · Linux x86-64 · Blood 0.0.25.** Blooddocker is an independent container engine. The CLI, process supervisor, HTTP server, registry client, build logic and port forwarder are written in Blood. Containers run on the Linux kernel without dockerd, containerd, runc or a Kiri server. The optional Docker CLI connects to Blooddocker's own Unix socket.
 
 [Rootless](#rootless-mode) · [Desktop](#desktop) · [Timings](benchmarks/README.md) · [Build](#build) · [Try it offline](#try-it-offline) · [Run a web service](#run-a-web-service) · [Use the Docker CLI](#use-the-docker-cli) · [Compatibility](#compatibility) · [Contribute](CONTRIBUTING.md)
 
@@ -22,7 +22,7 @@ Download `blooddocker-linux-amd64` from a successful [main branch build](https:/
 
 ~~~sh
 sha256sum -c SHA256SUMS
-sudo apt install ./blooddocker_0.4.0_amd64.deb
+sudo apt install ./blooddocker_0.5.0_amd64.deb
 blooddocker version
 sudo blooddocker bootstrap
 sudo blooddocker run --rm busybox echo hello
@@ -55,6 +55,27 @@ docker --host "unix://$HOME/.local/share/blooddocker/engine.sock" run --rm busyb
 The default user store is ~/.local/share/blooddocker. Select another private absolute directory with BLOODDOCKER_ROOT before starting the launcher. For a series of related native commands, use `blooddocker rootless shell` and run the normal CLI inside that shell. A separate rootless invocation enters a new user namespace. Use one shell or one API server for detached workloads, exec and shared network namespaces. Stop those workloads before closing the session.
 
 The [rootless tests](tests/rootless.sh) cover an offline BusyBox image, UID and GID mapping, PID 1, dropped capabilities, a read-only root, volume persistence and the Docker client. The [guest test](tests/rootless-vm.sh) boots an isolated Linux kernel in QEMU without a network adapter or host disk. It assigns test-only subordinate ranges in the guest and runs the checks under UID 1000. It exercises the filesystem copy fallback when OverlayFS is unavailable. Rootless resource limits need delegated cgroup controllers and are not covered by that check.
+
+## Monitor service health
+
+Health checks run inside a retained container using its configured user and working directory. Try the following in a mapped rootless shell after bootstrapping BusyBox.
+
+~~~sh
+blooddocker run -d --name web --health-cmd 'wget -qO- http://127.0.0.1:8080/ | grep -qx ready' --health-interval 1s --health-timeout 2s --health-retries 2 busybox sh -c 'echo ready >index.html && exec httpd -f -p 8080'
+blooddocker inspect web
+blooddocker exec web rm index.html
+sleep 4
+blooddocker inspect web
+blooddocker exec web sh -c 'echo ready >index.html'
+sleep 2
+blooddocker inspect web
+blooddocker stop web
+blooddocker rm web
+~~~
+
+The status starts at `starting`. Two consecutive failures in this example make it `unhealthy`. One successful check resets the streak and marks the service `healthy`. A failing check leaves the application running. Restart policies respond to process exit. Checks pause with the service and each new attempt starts with a fresh status. Native inspect reports `health`, `checks` and `failing_streak`. For a running container the Docker API exposes `State.Health.Status`, `State.Health.FailingStreak` and the effective `Config.Healthcheck`. Probe output is discarded.
+
+Use whole seconds from 1 to 30 and 1 to 30 retries. Defaults are a one-second interval after each check, a three-second timeout and three retries. Supply CMD or CMD-SHELL in Compose or the Docker API. No start period, auto-removal, Dockerfile inheritance or probe history is supported. Treat probes as trusted commands and avoid side effects. Recreate existing Compose services with down and up after changing a check. [Service tests](tests/health.sh) cover HTTP faults, timeouts, supervisor restarts and recovery.
 
 ## Restart policies
 
@@ -112,7 +133,7 @@ The exec difference was small and the older Blooddocker release had a lower exec
 Install the optional GTK 3 package alongside the CLI in a disposable Ubuntu graphical VM or Ubuntu WSL2 with WSLg. Start the desktop as your ordinary login. A terminal asks sudo for a short-lived authorization to run engine commands. The GUI uses the default local store. The package does not create a VM, start a background service or change Docker contexts.
 
 ~~~sh
-sudo apt install ./blooddocker_0.4.0_amd64.deb ./blooddocker-desktop_0.4.0_amd64.deb
+sudo apt install ./blooddocker_0.5.0_amd64.deb ./blooddocker-desktop_0.5.0_amd64.deb
 blooddocker-desktop
 ~~~
 
@@ -215,7 +236,7 @@ sudo ./out/blooddocker compose -f examples/compose.yaml down
 sudo ./out/blooddocker volume ls
 ~~~
 
-The example starts the counter after an HTTP probe inside the web container succeeds. Short-form depends_on requires a running service. Long-form conditions support service_started, service_healthy and service_completed_successfully. Completion waits up to 60 seconds. Define a healthcheck with an array beginning with CMD or CMD-SHELL. Timeout and interval use whole seconds from 1s to 30s. Retries range from 1 to 30. The --wait flag also checks services without dependents. These are startup checks only. Use down for reverse dependency order.
+The example starts the counter after an HTTP probe inside the web container succeeds. Short-form depends_on requires a running service. Long-form conditions support service_started, service_healthy and service_completed_successfully. Completion waits up to 60 seconds. Define a healthcheck with an array beginning with CMD or CMD-SHELL. Timeout and interval use whole seconds from 1s to 30s. Retries range from 1 to 30. The --wait flag also checks services without dependents. Checks continue after startup. Dependencies wait on the same status as inspect. Use down for reverse dependency order.
 
 Project names prefix container names. Volume names are store-wide and survive down. Recreate the project to pick up configuration changes. If a service fails halfway through startup, inspect the logs and run down with the same file to remove the project's containers.
 
@@ -282,7 +303,7 @@ The local API uses a bounded worker pool. A cleanup process checks the private e
 | Dockerfile | Multi-stage FROM, --target, COPY --from, WORKDIR, ENV, USER, RUN, CMD, ENTRYPOINT | Limited .dockerignore support. No BuildKit, layer cache, build secrets or substitution. Use a narrow context. |
 | Networking | Private loopback, opt-in slirp egress and DNS, shared container namespace, explicit host mode, loopback TCP publishing | No shared bridge, cross-service DNS discovery or UDP forwarding. Default containers have no outgoing internet route. |
 | Storage | Private OverlayFS for --rm with copy fallback, independent copies for retained containers and named volumes, read-only mounts, volume ls/create/inspect/rm | No snapshots of --rm containers or arbitrary host bind mounts |
-| Projects | Named YAML/JSON services, commands, environment, ports, named volumes, dependency order, startup probes, up/ps/down | A subset handled by the Blooddocker CLI. Restart policies are supported. No general Docker Compose plugin compatibility or continuous health monitoring. |
+| Projects | Named YAML/JSON services, commands, environment, ports, named volumes, dependency order, continuous health checks, up/ps/down | A subset handled by the Blooddocker CLI. Restart policies are supported. No general Docker Compose plugin compatibility. |
 | Docker client | Ping, version, info, Docker Hub pull, image listing, create/start, non-interactive run, wait, logs, inspect, exec, basic volumes and removal | No events, streaming stats, interactive attach, full filtering or remote daemon transport |
 
 Use `--memory 64m --cpus 0.5 --pids-limit 32` before the image name to apply resource limits. Use `--network host` only for trusted processes that explicitly need host networking. The server and CLI must use the same BLOODDOCKER_ROOT if you select a custom store.

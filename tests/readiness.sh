@@ -23,6 +23,14 @@ EOF
 "$bd" compose -f ok.json up
 "$bd" exec checks-server test -f /ready
 "$bd" exec checks-client true
+"$bd" inspect checks-server | jq -e '.health=="healthy"' >/dev/null
+"$bd" exec checks-server rm /ready
+for i in $(seq 1 150);do
+  if "$bd" inspect checks-server | jq -e '.health=="unhealthy"' >/dev/null;then break;fi
+  sleep .1
+done
+"$bd" inspect checks-server | jq -e '.health=="unhealthy"' >/dev/null
+"$bd" exec checks-client true
 order=$("$bd" compose -f ok.json down)
 test "$order" = "$(printf 'checks-client\nchecks-server\nchecks-setup')"
 cat > fail.json <<'EOF'

@@ -49,6 +49,8 @@ jobs:
           sudo timeout -k 10 90 python3 tests/staged_start.py "$PWD/out/blooddocker"
           sudo timeout -k 10 60 python3 tests/history.py "$PWD/out/blooddocker"
           sudo timeout -k 10 90 python3 tests/service_exec.py "$PWD/out/blooddocker"
+      - name: Verify health monitoring, failure and recovery
+        run: sudo timeout -k 10 150 bash tests/health.sh "$PWD/out/blooddocker"
       - name: Check dependency order, readiness and bounded probes
         run: sudo timeout -k 10 90 bash tests/readiness.sh "$PWD/out/blooddocker"
       - name: Verify a private TLS registry on loopback

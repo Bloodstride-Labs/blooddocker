@@ -1,0 +1,131 @@
+namespace blooddocker
+
+@derive(std.Json)
+struct Health {
+    stamp: str = ""
+    status: str = "starting"
+    checks: u64 = 0
+    failures: u64 = 0
+}
+
+priv fn validated_probe(p: Probe) -> Probe fails { Problem } {
+    check(!p.argv.is_empty() && !p.argv[0].is_empty() && p.argv.len()<=128,"invalid health command")?
+    if p.argv.len()==3 && p.argv[0]=="/bin/sh" && p.argv[1]=="-c" {
+        check(!p.argv[2].trim().is_empty(),"empty health command")?
+    }
+    for word in p.argv { check(!std.bytes.of_str(word).contains(0),"invalid health argument")? }
+    check(std.json.encode(p).len()<=16384,"health command too long")?
+    check(p.interval>=1 && p.interval<=30 && p.timeout>=1 && p.timeout<=30,"health times must be 1s to 30s")?
+    check(p.retries>=1 && p.retries<=30,"health retries must be 1 to 30")?
+    p.clone()
+}
+
+priv fn cli_duration(raw: str) -> u64 fails { Problem } {
+    check(raw.len()>1 && raw.ends_with("s"),"use a duration in whole seconds")?
+    number(raw[0..raw.len()-1].clone())?
+}
+
+priv fn api_duration(value: std.json.Value, fallback: u64) -> u64 fails { Problem } {
+    if value.is_null() { return fallback }
+    let ns=value.as_u64() ?? 1
+    if ns==0 { return fallback }
+    check(ns%1000000000==0,"only whole seconds are supported")?
+    ns/1000000000
+}
+
+priv fn api_probe(doc: std.json.Value) -> Probe fails { Problem } {
+    if doc.is_null() { return Probe {} }
+    allowed_fields(doc,["Test","Interval","Timeout","Retries","StartPeriod","StartInterval"])?
+    check(api_duration(field(doc,"StartPeriod"),0)?==0 && api_duration(field(doc,"StartInterval"),0)?==0,"probe start periods are unsupported")?
+    let parts=strings(field(doc,"Test"))?
+    if parts.len()==1 && parts[0]=="NONE" { return Probe {} }
+    check(parts.len()>=2,"supply a health command")?
+    let argv=rest(parts,1)
+    if parts[0]=="CMD-SHELL" {
+        check(parts.len()==2,"expected a single shell command")?
+        argv=["/bin/sh","-c",parts[1].clone()]
+    } else { check(parts[0]=="CMD","expected CMD or CMD-SHELL")? }
+    let raw=field(doc,"Retries")
+    let retries=if raw.is_null() { 0u64 } else { raw.as_u64() ?? 31u64 }
+    validated_probe(Probe { argv,interval:api_duration(field(doc,"Interval"),1)?,
+        timeout:api_duration(field(doc,"Timeout"),3)?,retries:if retries==0 { 3u64 } else { retries } })?
+}
+
+priv fn health_config(dir: str) -> Probe needs { Kernel,std.sys.Fs,std.sys.ProcSys } fails { Problem } {
+    if !exists("$dir/probe") { return Probe {} }
+    let raw=read("$dir/probe")?
+    let p=try { std.json.decode<Probe>(raw)? } catch { _ => fail problem("invalid health config") }
+    validated_probe(p)?
+}
+
+priv fn health_state(dir: str) -> Health needs { Kernel,std.sys.Fs,std.sys.ProcSys } fails { Problem } {
+    if !exists("$dir/probe") { return Health { status:"none" } }
+    let pid=running(dir)
+    if pid==0 { return Health { status:"stopped" } }
+    let stamp=identity(pid)
+    let raw=std.sys.Fs.read_text("$dir/health") ?? ""
+    if raw.is_empty() { return Health {} }
+    let h=try { std.json.decode<Health>(raw)? } catch { _ => fail problem("invalid health state") }
+    if stamp.is_empty() || h.stamp!=stamp { return Health {} }
+    h
+}
+
+priv fn record_check(mut h: Health, passed: bool, retries: u64) {
+    h.checks+=1
+    if passed { h.status="healthy";h.failures=0 }
+    else {
+        h.failures+=1
+        if h.failures>=retries { h.status="unhealthy" }
+    }
+}
+
+// Stay in the outer supervisor, outside the workload's namespaces.
+// The child owns one complete attempt. Bound the probe's process group
+// and verify PID and start time before publishing a result.
+priv fn watch_attempt(dir: str, child: i32, p: Probe) -> u8 needs { Kernel,std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.ProcSys } {
+    if p.argv.is_empty() { return wait_for(child) }
+    let state=Vec.filled<i32>(1,0)
+    let h=Health {}
+    let delay=0u64
+    loop {
+        let rc=Kernel.wait(child,mut state,1)
+        if rc==child { return exit_code(state[0]) }
+        if rc!=0 { return wait_for(child) }
+        if delay>0 { delay-=1 }
+        else {
+            let pid=running(dir)
+            if pid>1 && !exists("$dir/paused") {
+                let stamp=identity(pid)
+                if !stamp.is_empty() {
+                    if stamp!=h.stamp { h=Health { stamp:stamp.clone() } }
+                    let ok=check_once(dir,p,stamp) ?? false
+                    if running(dir)==pid && identity(pid)==stamp && !exists("$dir/paused") {
+                        record_check(mut h,ok,p.retries)
+                        try { atomic("$dir/health",std.json.encode(h))? } catch {
+                            Problem { .. } => {
+                                std.sys.Fs.remove("$dir/health") ?? ()
+                                std.sys.Stdio.eprintln("blooddocker: cannot publish health status")
+                            }
+                        }
+                    }
+                    delay=p.interval*20-1
+                }
+            }
+        }
+        let _=Kernel.sleep(50000)
+    }
+    125
+}
+
+test "unhealthy requires consecutive failures and a success resets the streak" {
+    let h=Health {}
+    record_check(mut h,false,2)
+    assert h.status=="starting"
+    record_check(mut h,true,2)
+    record_check(mut h,false,2)
+    assert h.status=="healthy" && h.failures==1
+    record_check(mut h,false,2)
+    assert h.status=="unhealthy"
+    record_check(mut h,true,2)
+    assert h.status=="healthy" && h.failures==0 && h.checks==5
+}
