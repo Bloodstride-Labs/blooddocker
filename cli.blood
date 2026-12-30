@@ -4,6 +4,8 @@ priv fn help() needs { Kernel, std.sys.Stdio, std.sys.ProcSys } {
     say("blooddocker 0.2.1  |  Linux container engine")
     say("  bootstrap [IMAGE]                  make a local BusyBox image")
     say("  pull IMAGE[:TAG]                   fetch a public Docker Hub image")
+    say("  login HOST --username USER --password-stdin | logout HOST")
+    say("  fetch HOST/REPO:TAG LOCAL | push LOCAL HOST/REPO:TAG")
     say("  import ROOTFS TAG [COMMAND...]     import a trusted directory")
     say("  build -t TAG [--target STAGE] [CONTEXT]")
     say("  images | tag IMAGE TAG | rmi IMAGE")
@@ -199,6 +201,10 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Kernel, std.sys.Process, std.sys.
     if args[0]=="version" || args[0]=="--version" { say("blooddocker 0.2.1"); return 0 }
     let base=setup()?
     let cmd=args[0]
+    if cmd=="login" || cmd=="logout" || cmd=="push" || cmd=="fetch" {
+        registry_command(base,args)?
+        return 0
+    }
     if cmd=="compose" { compose(base,args)?;return 0 }
     if cmd=="save" {
         check(args.len()==4 && args[1]=="-o","save -o FILE IMAGE")?

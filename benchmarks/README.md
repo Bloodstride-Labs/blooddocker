@@ -8,11 +8,11 @@ Blooddocker and Podman used their own CLIs. Docker Engine and Kiri used Docker C
 
 | Engine | Run true | Write 1 MiB | Exec echo |
 | --- | ---: | ---: | ---: |
-| Blooddocker 0.2.1 | 12.87 / 14.87 | 18.76 / 26.33 | 3.20 / 5.16 |
-| Docker | 242.86 / 328.76 | 265.55 / 467.29 | 97.69 / 116.58 |
-| Podman | 200.85 / 233.74 | 205.46 / 313.75 | 160.96 / 191.31 |
-| Kiri | 40.96 / 51.58 | 47.99 / 80.86 | 27.96 / 33.87 |
-| Blooddocker 0.1.0 | 51.49 / 62.02 | 53.79 / 74.34 | 14.04 / 21.52 |
+| Blooddocker 0.2.1 | 13.29 / 22.23 | 18.56 / 26.93 | 2.95 / 4.19 |
+| Docker | 249.34 / 308.88 | 251.08 / 316.65 | 85.74 / 109.63 |
+| Podman | 204.23 / 219.26 | 211.22 / 261.18 | 151.92 / 171.86 |
+| Kiri | 39.81 / 53.17 | 47.27 / 66.76 | 24.08 / 28.78 |
+| Blooddocker 0.1.0 | 51.47 / 60.40 | 53.56 / 68.95 | 12.21 / 20.23 |
 
 [Raw samples](v021.json). The native Blooddocker workflow had the lowest median for all three workloads in this run. Its process startup time includes less client work than a Docker CLI invocation.
 
@@ -22,10 +22,10 @@ Docker CLI 29.1.3 ran the timed operations for all four engines. Podman used its
 
 | Engine | Run true | Write 1 MiB | Exec echo |
 | --- | ---: | ---: | ---: |
-| Blooddocker 0.2.1 | 48.27 / 89.43 | 47.71 / 63.56 | 25.24 / 38.51 |
-| Docker | 291.75 / 413.24 | 247.26 / 354.70 | 90.88 / 103.65 |
-| Podman | 352.82 / 429.25 | 334.55 / 366.78 | 104.64 / 126.07 |
-| Kiri | 45.53 / 85.85 | 46.50 / 57.72 | 24.72 / 36.23 |
+| Blooddocker 0.2.1 | 42.52 / 61.03 | 48.26 / 76.86 | 25.87 / 30.89 |
+| Docker | 251.87 / 345.37 | 262.55 / 358.37 | 89.22 / 111.36 |
+| Podman | 340.63 / 383.14 | 338.55 / 383.67 | 108.64 / 132.37 |
+| Kiri | 40.98 / 55.58 | 46.84 / 67.20 | 25.81 / 39.21 |
 
 [Raw samples](shared-v021.json). Kiri had the lowest median in each shared-client case. Even with the same client, the results include connection handling and the entire lifecycle. They do not isolate the kernel or predict application throughput.
 
@@ -33,7 +33,7 @@ Docker CLI 29.1.3 ran the timed operations for all four engines. Podman used its
 
 ## Reproduce
 
-The run used Ubuntu 24.04 userspace under WSL2, Linux 6.18.33.2, Docker Engine 29.1.3 with overlay2, Podman 4.9.3 with crun and overlay, and Kiri 0.3.0 reporting API 1.47. Docker Engine used a dedicated data root without a bridge. The WSL kernel and storage were shared. The local engines and Kiri had separate data stores and different existing state. No CPU pinning or dedicated physical host was used.
+The timed binary corresponds to the container execution code at 0bdefa4, before adding the optional private transfer commands. The run used Ubuntu 24.04 userspace under WSL2, Linux 6.18.33.2, Docker Engine 29.1.3 with overlay2, Podman 4.9.3 with crun and overlay, and Kiri 0.3.0 reporting API 1.47. Docker Engine used a dedicated data root without a bridge. The WSL kernel and storage were shared. The local engines and Kiri had separate data stores and different existing state. No CPU pinning or dedicated physical host was used.
 
 Use a disposable Linux environment. The harness creates random temporary image names and removes the test workloads and images. It requires explicit Docker and Kiri socket paths. Adjust these examples to the sockets in your VM.
 

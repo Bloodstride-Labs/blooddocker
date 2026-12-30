@@ -25,7 +25,7 @@ Section: admin
 Priority: optional
 Homepage: https://github.com/Bloodstride-Labs/blooddocker
 Depends: libc6 (>= 2.36), libseccomp2, busybox-static, coreutils, iproute2, tar, libarchive-tools, umoci, curl, ca-certificates, yq
-Recommends: slirp4netns
+Recommends: slirp4netns, skopeo
 Description: Experimental Linux container engine written in Blood
  Build and run trusted images in a disposable Linux VM.
  This package does not start a daemon or change Docker contexts.

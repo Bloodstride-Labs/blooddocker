@@ -154,6 +154,25 @@ sudo ./out/blooddocker rm notes
 
 Use a fresh destination. Restore an archive into a store without the existing tag using `blooddocker load -i snapshot.tar`. Use `export NAME FILE` for a root filesystem tarball or `import DIRECTORY IMAGE [COMMAND...]` for a trusted filesystem directory.
 
+## Authenticated image transfers
+
+For a private TLS registry install skopeo. The optional login, push, fetch and logout commands run Skopeo as the transport. Blooddocker prepares the single-layer image for upload. On download it checks the OS and architecture, unpacks the OCI image with umoci and publishes a new local tag. Public Docker Hub pull still uses the built-in client.
+
+Replace the example host, user and repository with ones you control. Run these commands in Bash in a disposable VM. The push updates a remote tag. Use a new tag if you need to preserve a prior image.
+
+~~~bash
+sudo apt install skopeo
+sudo -v
+read -rs -p 'Registry password or token ' token
+printf '%s\n' "$token" | sudo -n blooddocker login registry.example.org --username developer --password-stdin
+unset token
+sudo blooddocker push landing registry.example.org/team/landing:trial
+sudo blooddocker fetch registry.example.org/team/landing:trial incoming:trial
+sudo blooddocker logout registry.example.org
+~~~
+
+Only use short-lived, least-privilege test tokens. Login records are readable by root in the VM. A private CA can be installed as a trusted file at /var/lib/blooddocker/registry/certs/HOST/ca.crt (include the port in HOST when specified). Certificates must match the destination host. Credentials and tag updates are separate from the desktop and Docker API.
+
 ## Use the Docker CLI
 
 In one terminal run the optional local server.
@@ -182,7 +201,7 @@ The HTTP server implements a subset of the [Docker Engine API](https://docs.dock
 | Lifecycle | create, foreground and detached run, start, stop, restart, kill, pause, unpause, wait, inspect, ps, logs, rm | No interactive PTY or restart policies. Pause sends a signal to PID 1. Detached logs combine output streams. |
 | Execution | Run commands in a live container, numeric UID, working directory, environment, read-only root | No user namespace, arbitrary capabilities, privileged mode or GPU access |
 | Resources | cgroup v2 memory, CPU quota and process limits, basic stats | Requires writable delegated controllers. No global resource management. |
-| Images | Bootstrap, import, pull, list, tag, commit, save, load, export, remove | Public Docker Hub Linux amd64 tags. No push, private login, multi-platform selection or incremental pull cache. Load expects the single-layer archive produced by save. |
+| Images | Bootstrap, import, pull, list, tag, commit, save, load, export, remove, optional TLS registry login, fetch and push | Linux amd64 tags. No multi-platform selection or incremental pull cache. Load expects the single-layer archive produced by save. |
 | Dockerfile | Multi-stage FROM, --target, COPY --from, WORKDIR, ENV, USER, RUN, CMD, ENTRYPOINT | No BuildKit, layer cache, build secrets, substitution or .dockerignore. Use a narrow context. |
 | Networking | Private loopback, opt-in slirp egress and DNS, shared container namespace, explicit host mode, loopback TCP publishing | No shared bridge, cross-service DNS discovery or UDP forwarding. Default containers have no outgoing internet route. |
 | Storage | Private OverlayFS for --rm with copy fallback, independent copies for retained containers and named volumes, read-only mounts, volume ls/create/inspect/rm | No snapshots of --rm containers or arbitrary host bind mounts |
@@ -206,5 +225,7 @@ sudo bash tests/linux.sh "$PWD/out/blooddocker"
 sudo bash tests/example.sh "$PWD/out/blooddocker"
 sudo bash tests/registry.sh "$PWD/out/blooddocker"
 ~~~
+
+The [concurrency regression](tests/concurrency.py) checks 128 native and 128 Docker CLI jobs with eight workers, exact output and empty state directories. The [private registry test](tests/private-registry.sh) uses a temporary CA and isolated registry on loopback. It needs docker-registry, apache2-utils, openssl and skopeo.
 
 See [the benchmark results and raw data](benchmarks/README.md), [CI runs](https://github.com/Bloodstride-Labs/blooddocker/actions) and [contribution instructions](CONTRIBUTING.md).

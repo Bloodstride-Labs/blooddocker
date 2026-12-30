@@ -1,0 +1,103 @@
+namespace blooddocker
+
+priv fn registry_host(name: str) -> str fails { Problem } {
+    let parts=name.split(":")
+    check(parts.len()==1 || parts.len()==2,"use a registry host and optional port")?
+    let host=parts[0]
+    check(host.len()<=253 && (host.contains(".") || host=="localhost"),"use a fully qualified registry hostname")?
+    for label in host.split(".") {
+        check(valid(label) && label.len()<=63 && !label.contains("_") && !label.ends_with("-"),"invalid registry hostname")?
+    }
+    if parts.len()==2 { let _=port_number(parts[1])? }
+    name.clone()
+}
+
+priv fn registry_ref(ref: str) -> str fails { Problem } {
+    let path=ref.split("/")
+    check(path.len()>=2 && ref.len()<=380,"expected registry/repository:tag")?
+    let host=registry_host(path[0])?
+    for i in 1..path.len() {
+        let part=path[i].split(":")
+        if i==path.len()-1 { check(part.len()==2 && valid(part[1]),"a remote tag is required")? }
+        else { check(part.len()==1,"invalid repository")? }
+        check(valid(part[0]) && part[0].lower()==part[0],"invalid repository component")?
+    }
+    host
+}
+
+// Use an isolated home and a dedicated auth file. Only login inherits
+// stdin. Never pass passwords as arguments or copy the caller's environment.
+priv fn transfer(base: str, args: Vec<str>, login: bool) needs { Kernel, std.sys.ProcSys } fails { Problem } {
+    let pid=Kernel.fork()
+    check(pid>=0,"cannot start registry transport")?
+    if pid==0 {
+        if !login {
+            let sink=Kernel.open(z("/dev/null"),0,0)
+            if sink<0 || Kernel.redirect(sink,0)!=0 { Kernel.halt(125) }
+        }
+        if Kernel.close_range(3,4294967295,4)!=0 { Kernel.halt(125) }
+        let env: Vec<str> = ["HOME=$base/registry","PATH=/usr/bin:/bin","REGISTRY_AUTH_FILE=$base/registry/auth.json","LANG=C.UTF-8"]
+        let _=std.sys.ProcSys.execve("/usr/bin/skopeo",args,env) ?? -1
+        Kernel.halt(125)
+    }
+    check(wait_for(pid)==0,"registry transport failed, verify the registry, credentials, CA and skopeo installation")?
+}
+
+priv fn registry_command(base: str, args: Vec<str>) needs { Kernel, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } fails { Problem } {
+    let cmd=args[0]
+    let home="$base/registry"
+    let auth="$home/auth.json"
+    if !exists(home) { mkdir(home)? }
+    let lock=lock_path("$home/transfer.lock")?
+    defer close_fd(lock)
+    check(exists("/usr/bin/skopeo"),"install skopeo to use authenticated registries")?
+    if cmd=="login" || cmd=="logout" {
+        let host=registry_host(require_arg(args,1)?)?
+        let certs="$home/certs/$host"
+        if cmd=="logout" {
+            check(args.len()==2,"logout HOST")?
+            transfer(base,["skopeo","logout","--authfile",auth.clone(),host.clone()],false)?
+        } else {
+            check(args.len()==5 && args[2]=="--username" && args[4]=="--password-stdin" && clean(args[3]) && !args[3].is_empty(),"login HOST --username USER --password-stdin")?
+            let login: Vec<str> = ["skopeo","login","--tls-verify=true","--authfile",auth.clone(),"--username=${args[3]}","--password-stdin"]
+            if exists(certs) { login.push("--cert-dir=$certs") }
+            login.push(host.clone())
+            transfer(base,login,true)?
+            check(Kernel.permissions(z(auth),384)==0,"cannot protect auth file")?
+        }
+        return
+    }
+    check(args.len()==3,"push LOCAL HOST/REPO:TAG or fetch HOST/REPO:TAG LOCAL")?
+    let push=cmd=="push"
+    let remote=if push { args[2].clone() } else { args[1].clone() }
+    let tag=if push { args[1].clone() } else { args[2].clone() }
+    let host=registry_ref(remote)?
+    let certs="$home/certs/$host"
+    let stage=stage_dir(base)?
+    defer discard(stage)
+    let side=if push { "dest" } else { "src" }
+    let copy: Vec<str> = ["skopeo","--override-os","linux","--override-arch","amd64","copy","--authfile",auth.clone(),"--$side-tls-verify=true"]
+    if exists(certs) { copy.push("--$side-cert-dir=$certs") }
+    if push {
+        save_image(base,tag,"$stage/saved.tar")?
+        copy.push("docker-archive:$stage/saved.tar")
+        copy.push("docker://$remote")
+        transfer(base,copy,false)?
+    } else {
+        check(!exists(image_dir(base,tag)?),"local tag exists")?
+        let oci="$stage/oci"
+        copy.push("docker://$remote")
+        copy.push("oci:$oci:latest")
+        transfer(base,copy,false)?
+        let meta=json(capture(["/usr/bin/skopeo","inspect","--config","oci:$oci:latest"])?)?
+        check(string(meta,"os")=="linux" && string(meta,"architecture")=="amd64","expected linux/amd64")?
+        unpack_oci(base,tag,stage,meta)?
+    }
+}
+
+test "registry transport requires an explicit host, repository and tag" {
+    assert registry_ref("localhost:5000/demo/base:v1")?=="localhost:5000"
+    for r in ["app","host/x:y","example.org/missing","example.org/../bad:v1","https://example.org/x:v1","host.test:65536/x:y"] {
+        assert (registry_ref(r) ?? "")==""
+    }
+}
