@@ -239,15 +239,22 @@ priv fn api_create(base: str, request: Request, doc: std.json.Value, filter: u64
     cfg.pids=field(host,"PidsLimit").as_u64() ?? 0
     cfg.readonly=field(host,"ReadonlyRootfs").as_bool() ?? false
     cfg.mounts=strings(field(host,"Binds"))?
-    prepare(base,name,cfg,field(host,"AutoRemove").as_bool() ?? false,restart_spec(host)?,api_probe(field(doc,"Healthcheck"))?)?
-    if field(host,"AutoRemove").as_bool() ?? false {
+    let auto_remove=field(host,"AutoRemove").as_bool() ?? false
+    prepare(base,name,cfg,auto_remove,restart_spec(host)?,api_probe(field(doc,"Healthcheck"))?,auto_remove)?
+    if auto_remove {
         let location=container(base,name)?
-        temporary("$location/auto","1")?
         if (field(doc,"AttachStdout").as_bool() ?? false) || (field(doc,"AttachStderr").as_bool() ?? false) {
             stage_start(base,name,location,cfg,filter)
         }
     }
     resource_id(container(base,name)?)?
+}
+
+// Linux reports POLLERR, POLLHUP and POLLNVAL even with no requested
+// events. A client's write-half shutdown is valid during an attach.
+priv fn observer_gone(fd: i32) -> bool needs { Kernel } {
+    let flags: Vec<i32>=[fd,0]
+    Kernel.poll(mut flags,1,0)>0 && ((flags[1]>>16)&56)!=0
 }
 
 priv fn send_logs(fd: i32, dir: str, upgrade: bool, tail: str) needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
@@ -264,6 +271,7 @@ priv fn send_logs(fd: i32, dir: str, upgrade: bool, tail: str) needs { Kernel, s
     check(output(fd,std.bytes.of_str("HTTP/1.1 $suffix\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n")),"closed socket")?
     if upgrade {
         for _i in 0..120000u64 {
+            if observer_gone(fd) { return }
             if exists("$dir/exit") || !exists("$dir/config.json") || running(dir)>0 { break }
             let _=Kernel.sleep(250)
         }
@@ -276,6 +284,7 @@ priv fn send_logs(fd: i32, dir: str, upgrade: bool, tail: str) needs { Kernel, s
         let finished= !upgrade || exists("$dir/exit") || !exists("$dir/config.json")
         let got=Kernel.read_fd(mut_fd,mut buf,32768)
         if got==0 && !finished {
+            if observer_gone(fd) { return }
             let _=Kernel.sleep(500)
             continue
         }
@@ -299,7 +308,7 @@ priv fn handle(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, st
         return
     }
     if get && path=="/version" {
-        reply(fd,"{\"Version\":\"0.5.2\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.44\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"Platform\":{\"Name\":\"Blooddocker\"}}")
+        reply(fd,"{\"Version\":\"0.5.3\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.44\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"Platform\":{\"Name\":\"Blooddocker\"}}")
         return
     }
     if get && path=="/info" {
@@ -308,7 +317,7 @@ priv fn handle(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, st
         for n in names { if running("$base/containers/$n")>0 { mut_count+=1 } }
         let total=names.len()
         let images=directories("$base/images")?.len()
-        reply(fd,"{\"Name\":\"blooddocker\",\"ServerVersion\":\"0.5.2\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"Containers\":$total,\"ContainersRunning\":$mut_count,\"Images\":$images,\"Driver\":\"copy\",\"DockerRootDir\":${std.json.encode(base)}}")
+        reply(fd,"{\"Name\":\"blooddocker\",\"ServerVersion\":\"0.5.3\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"Containers\":$total,\"ContainersRunning\":$mut_count,\"Images\":$images,\"Driver\":\"copy\",\"DockerRootDir\":${std.json.encode(base)}}")
         return
     }
     if get && (path=="/containers/json" || path=="/images/json") {
@@ -378,6 +387,9 @@ priv fn handle(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, st
             let spins=0u64
             while !exists("$dir/exit") {
                 if !exists("$dir/config.json") { return }
+                // An active auto-remove job still needs its cleanup owner.
+                // Retained containers never depend on an abandoned waiter.
+                if observer_gone(fd) && !exists("$dir/auto") { return }
                 let _=Kernel.sleep(if spins<100 { 250 } else { 25000 })
                 spins+=1
             }
@@ -425,9 +437,12 @@ priv fn serve(base: str) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.St
 }
 
 priv fn connection(base: str, peer: i32, filter: u64) needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } {
-    // Five-second receive timeout covers idle clients and partial headers.
+    // Limit each stalled receive or send, including a log reader that
+    // stops draining output. Active transfers can continue past five seconds.
     let timeout: Vec<i32> = [5,0,0,0]
-    if Kernel.set_option(peer,1,20,timeout,16)!=0 { Kernel.halt(125) }
+    if Kernel.set_option(peer,1,20,timeout,16)!=0 || Kernel.set_option(peer,1,21,timeout,16)!=0 {
+        Kernel.halt(125)
+    }
     for _i in 0..64u64 {
         let req=try { receive(peer)? } catch { Problem { message } => {
             if message!="incomplete headers" { error_reply(peer,400,message) }

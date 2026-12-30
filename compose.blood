@@ -99,7 +99,7 @@ priv fn compose(base: str, argv: Vec<str>) needs { Kernel, std.sys.Process, std.
             check((read("$dir/project") ?? "")==project,"unrelated container named $name")?
         } else if action=="up" {
             let cfg=service_config(base,spec)?
-            prepare(base,name,cfg,false,restart,probe)?
+            prepare(base,name,cfg,false,restart,probe,false)?
             write("$dir/project",project)?
         } else { continue }
         if action=="up" {
