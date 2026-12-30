@@ -277,7 +277,7 @@ priv fn setup() -> str needs { Kernel, std.sys.Process, std.sys.Fs, std.sys.Env,
     let info=Vec.filled<u8>(256,0)
     check(Kernel.statx(-100,path,256,11,mut info)==0 && (info[0]&11)==11,"state stat failed")?
     check(info[20]==0 && info[21]==0 && info[22]==0 && info[23]==0 && info[28]==192 && info[29]==65,"state directory must be owned by root, mode 0700")?
-    for sub in ["containers","images","volumes","tmp"] {
+    for sub in ["containers","images","volumes","tmp","by-id"] {
         if !exists("$base/$sub") { mkdir("$base/$sub")? }
     }
     base

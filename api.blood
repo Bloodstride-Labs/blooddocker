@@ -110,9 +110,21 @@ priv fn new_id() -> str needs { Kernel } fails { Problem } {
 priv fn resolve(base: str, key: str) -> str needs { Kernel, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
     let path=container(base,key)?
     if exists("$path/config.json") { return key.clone() }
+    // A full ID can be looked up without scanning other lifecycles.
+    // Verify against the authoritative record after every index lookup.
+    if key.len()==64 {
+        let cached=std.sys.Fs.read_text("$base/by-id/$key") ?? ""
+        if valid(cached) && (resource_id("$base/containers/$cached") ?? "")==key { return cached }
+    }
     let hit=""
     for name in directories("$base/containers")? {
-        let id=resource_id("$base/containers/$name")?
+        let dir="$base/containers/$name"
+        let id=try { resource_id(dir)? } catch {
+            Problem { message } => {
+                if !exists(dir) { continue }
+                fail problem(message)
+            }
+        }
         if id.starts_with(key) {
             check(hit.is_empty(),"ambiguous container id")?
             hit=name.clone()
@@ -242,9 +254,12 @@ priv fn send_logs(fd: i32, dir: str, upgrade: bool, tail: str) needs { Kernel, s
     if mut_fd<0 { return }
     let buf=Vec.filled<u8>(32768,0)
     loop {
+        // An EOF and the child exit can cross. Observe completion BEFORE
+        // reading so the final read drains writes that raced the last EOF.
+        let finished= !upgrade || exists("$dir/exit") || !exists("$dir/config.json")
         let got=Kernel.read_fd(mut_fd,mut buf,32768)
-        if got==0 && upgrade && running(dir)>0 {
-            let _=Kernel.sleep(10000)
+        if got==0 && !finished {
+            let _=Kernel.sleep(500)
             continue
         }
         if got<=0 { break }
@@ -286,7 +301,12 @@ priv fn handle(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Process
         } else {
             let all=query(req,"all")
             for n in directories("$base/containers")? {
-                if all=="1" || all=="true" || running("$base/containers/$n")>0 { list.push(record(base,n,false)?) }
+                let location="$base/containers/$n"
+                if all=="1" || all=="true" || running(location)>0 {
+                    try { list.push(record(base,n,false)?) } catch {
+                        Problem { message } => { if exists(location) { fail problem(message) } }
+                    }
+                }
             }
         }
         let items=std.text.join(list,",")
@@ -337,9 +357,11 @@ priv fn handle(base: str, fd: i32, req: Request) needs { Kernel, std.sys.Process
             // Docker waits for HTTP headers before it sends the start request.
             let head="HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n"
             check(output(fd,std.bytes.of_str(head)),"wait client closed")?
+            let spins=0u64
             while !exists("$dir/exit") {
-                if !exists("$dir/config.json") { error_reply(fd,404,"already removed");return }
-                let _=Kernel.sleep(250)
+                if !exists("$dir/config.json") { return }
+                let _=Kernel.sleep(if spins<100 { 250 } else { 25000 })
+                spins+=1
             }
             let code=number(read("$dir/exit")?)?
             if exists("$dir/auto") {
