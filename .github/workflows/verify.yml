@@ -42,6 +42,7 @@ jobs:
       - name: Verify API worker recovery and stale execution rejection
         run: |
           sudo timeout -k 10 90 python3 tests/workers.py "$PWD/out/blooddocker"
+          sudo timeout -k 10 60 python3 tests/history.py "$PWD/out/blooddocker"
           sudo timeout -k 10 90 python3 tests/service_exec.py "$PWD/out/blooddocker"
       - name: Check dependency order, readiness and bounded probes
         run: sudo timeout -k 10 90 bash tests/readiness.sh "$PWD/out/blooddocker"

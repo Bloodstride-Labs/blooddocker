@@ -281,7 +281,7 @@ priv fn handle(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, st
         return
     }
     if get && path=="/version" {
-        reply(fd,"{\"Version\":\"0.2.2\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.44\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"Platform\":{\"Name\":\"Blooddocker\"}}")
+        reply(fd,"{\"Version\":\"0.2.3\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.44\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"Platform\":{\"Name\":\"Blooddocker\"}}")
         return
     }
     if get && path=="/info" {
@@ -290,7 +290,7 @@ priv fn handle(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, st
         for n in names { if running("$base/containers/$n")>0 { mut_count+=1 } }
         let total=names.len()
         let images=directories("$base/images")?.len()
-        reply(fd,"{\"Name\":\"blooddocker\",\"ServerVersion\":\"0.2.2\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"Containers\":$total,\"ContainersRunning\":$mut_count,\"Images\":$images,\"Driver\":\"copy\",\"DockerRootDir\":${std.json.encode(base)}}")
+        reply(fd,"{\"Name\":\"blooddocker\",\"ServerVersion\":\"0.2.3\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"Containers\":$total,\"ContainersRunning\":$mut_count,\"Images\":$images,\"Driver\":\"copy\",\"DockerRootDir\":${std.json.encode(base)}}")
         return
     }
     if get && (path=="/containers/json" || path=="/images/json") {
@@ -491,6 +491,7 @@ priv fn exec_api(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, 
     check(parts.len()==4 && parts[2].len()==64,"invalid exec request")?
     let key=checked(parts[2])?
     let root="$base/tmp/exec-${key[0..32]}/$key"
+    if !exists(root) { error_reply(fd,404,"execution request not found");return }
     let payload=read(root)?
     let job=try { std.json.decode<Execution>(payload)? } catch { _ => fail problem("invalid execution request") }
     let dir=container(base,job.name)?
@@ -509,7 +510,7 @@ priv fn exec_api(base: str, fd: i32, req: Request, filter: u64) needs { Kernel, 
     let lock=Kernel.open(z(root),0x80000,0)
     check(lock>=0,"unknown execution request")?
     defer close_fd(lock)
-    check(Kernel.lock(lock,6)==0 && !exists("$root.status") && read("$dir/process")?==job.stamp,"stale exec")?
+    check(Kernel.lock(lock,6)==0 && exists(root) && !exists("$root.status") && read("$dir/process")?==job.stamp,"stale exec")?
     if exists("$dir/command.sock") {
         let gate=Kernel.open(z("$dir/command.lock"),0x80042,384)
         if gate>=0 {

@@ -1,5 +1,31 @@
 # Same-client measurements on WSL2
 
+## Blooddocker 0.2.3 with automatic execution history cleanup
+
+The same Docker CLI 29.1.3 ran all timed commands against distinct local Unix sockets. The host, image preparation and workload loop were the same as in the 0.2.2 comparison below. Each cell shows median / nearest-rank p95 in milliseconds. Lower is faster. Three independent 101-sample rounds contribute to each cell. Faster pairs count the rounds of randomized execution in which Blooddocker had a lower time than Kiri for the same workload.
+
+| Workload | Blooddocker 0.2.3 | Kiri 0.3.0 | Blooddocker 0.2.1 | Median reduction vs Kiri | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Run true | 46.52 / 60.35 | 49.15 / 64.23 | 50.71 / 78.42 | 5.35% | 214 / 303 |
+| Write 1 MiB | 51.43 / 65.01 | 54.46 / 66.66 | 59.97 / 82.35 | 5.56% | 196 / 303 |
+| Exec echo | 28.98 / 38.57 | 29.68 / 40.97 | 31.00 / 40.43 | 2.36% | 181 / 303 |
+
+[Round 1](release-023-1.json) · [Round 2](release-023-2.json) · [Round 3](release-023-3.json) · [Harness](paired.py)
+
+These results measure short commands on one machine. The exec margin in particular is small relative to the spread between commands. Repeat on the target host before choosing an engine. The previous build and the prior development measurements remain below for comparison.
+
+### Sustained local traffic
+
+The optional [mixed workload](../tests/mixed.py) runs two exec streams, two temporary run streams, container listings and HTTP requests to a published port. It samples the API process tree and checks for retained records after teardown. This is a functional stress test. Host load and concurrent activities can affect the work count. Summed resident memory counts shared pages more than once. Detached supervisors can be reparented and leave the sampled process tree.
+
+~~~sh
+sudo python3 tests/mixed.py --engine "$PWD/out/blooddocker" --seconds 75 --drain
+~~~
+
+A 75-second check of 0.2.2 left 4,888 temporary files while the service was live. A separate 75-second check of 0.2.3 completed 8,949 operations and had 2,394 such files after three seconds of inactivity. Both removed all records after teardown. A follow-up run with --drain completed 9,254 operations in 75 seconds. Its 2,520 recent records expired while the service stayed online. A process tree sample peaked at 18 processes, 37,084 KiB of summed resident memory and 115 open descriptors. Up to two transient zombies were observed while busy, with none after the load ended. Cleanup limits retention time. It does not set a hard quota on concurrent jobs or logs.
+
+## Blooddocker 0.2.2
+
 The Docker 29.1.3 client issued each command against three local Unix sockets. The data covers a release build of Blooddocker 0.2.2, the previous 0.2.1 CI binary and Kiri 0.3.0 (reporting its compatible server version 27.5.1). Times include the client process and its round trips. Lower values are faster.
 
 ## Results

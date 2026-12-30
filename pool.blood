@@ -34,7 +34,19 @@ priv fn run_pool(base: str, fd: i32, lock: i32, filter: u64) needs { Kernel, std
     check(Kernel.set_option(fd,1,20,timeout,16)==0,"cannot set accept timeout")?
     let workers=Vec.new<Worker>()
     let buf=Vec.filled<u8>(64,0)
+    let next_sweep=Kernel.now(0)+10
     loop {
+        let now=Kernel.now(0)
+        if now>=next_sweep {
+            next_sweep=now+10
+            // Filesystem enumeration must not stall the socket pool.
+            let collector=Kernel.fork()
+            if collector==0 {
+                let _=Kernel.close_range(3,4294967295,0)
+                sweep_jobs(base,now)
+                Kernel.halt(0)
+            }
+        }
         let available=0u64
         for w in workers { if !w.busy { available+=1 } }
         while (workers.len()<6 || available<2) && workers.len()<128 {

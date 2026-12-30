@@ -1,0 +1,44 @@
+namespace blooddocker
+
+// These records are a local API cache. Completed jobs stay inspectable
+// for 30 seconds. Give unstarted clients five minutes to send a start.
+priv fn aged(path: str, now: i64, age: i64) -> bool needs { Kernel, std.sys.Fs, std.sys.ProcSys } {
+    let meta=try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+    meta.kind is .File && meta.modified.ns/1000000000<now-age
+}
+
+priv fn expire_job(path: str, now: i64) needs { Kernel, std.sys.Fs, std.sys.ProcSys } {
+    let status="$path.status"
+    let finished=exists(status)
+    if finished {
+        if !aged(status,now,30) { return }
+    } else if !aged(path,now,300) { return }
+    // Hold the same inode lock as exec start. Recheck after locking in
+    // case an unstarted request completed during this scan.
+    let fd=Kernel.open(z(path),0xa0000,0)
+    if fd<0 { return }
+    defer close_fd(fd)
+    if Kernel.lock(fd,6)!=0 { return }
+    if exists(status) {
+        if !aged(status,now,30) { return }
+    } else if !aged(path,now,300) { return }
+    std.sys.Fs.remove(path) ?? ()
+    std.sys.Fs.remove(status) ?? ()
+    std.sys.Fs.remove("$path.pending") ?? ()
+}
+
+priv fn sweep_jobs(base: str, now: i64) needs { Kernel, std.sys.Fs, std.sys.ProcSys } {
+    let guard=lock_path("$base/history.lock") ?? -1
+    if guard<0 { return }
+    defer close_fd(guard)
+    for folder in directories("$base/tmp") ?? [] {
+        if folder.len()!=37 || !folder.starts_with("exec-") || !valid(folder) { continue }
+        let root="$base/tmp/$folder"
+        let jobs=std.sys.Fs.list(root) ?? []
+        for job in jobs {
+            if job.kind is .File && job.name.len()==64 && valid(job.name) && job.name.starts_with(folder[5..37]) {
+                expire_job("$root/${job.name}",now)
+            }
+        }
+    }
+}
